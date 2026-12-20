@@ -56,6 +56,10 @@ Also useful:
   reframework\data\VRoidAvatar\hunter_skeleton.txt  the hunter's bones and how they were matched
   re2_framework_log.txt (game folder)               REFramework's log; lines start with [VRoidAvatar]
 
+* "Avatar on screen" (in the menu) shows how many pixels the avatar covers and whether the game's
+  depth buffer is used to hide it behind scenery. The mod measures this itself and switches the
+  scenery check off when the game's depth buffer would hide the whole avatar. 0 pixels means the
+  avatar is drawn somewhere off screen: please send status.json.
 * "Plugin: NOT LOADED"      -> VRoidAvatar.dll must be in <game>\reframework\plugins\ and REFramework installed.
 * Avatar not visible, hunter still visible -> check the status for an error; make sure the game is in DX12 mode.
 * Avatar looks inside-out   -> Troubleshooting > "Flip triangle winding".

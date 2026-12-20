@@ -60,6 +60,11 @@ public:
     void on_device_reset();
 
     const std::string& status() const;
+    // Result of the depth self-check: how many pixels the avatar covers and whether the game's depth is used.
+    std::string check_status() const;
+    uint64_t visible_pixels() const;
+    // Consecutive self-checks in which the avatar covered no pixels at all (off screen / wrong camera).
+    int empty_probes() const;
     uint32_t backbuffer_width() const;
     uint32_t backbuffer_height() const;
 

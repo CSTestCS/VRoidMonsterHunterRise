@@ -37,6 +37,7 @@ cbuffer Frame : register(b0) {
     float4 g_flags;          // x: occlusion, y: reverse z, z: encode sRGB, w: depth bias
     float4 g_sun;            // rgb: game sun color (luminance 1), w: 1 = light from the game
     float4 g_env;            // x: exposure, y: color saturation kept, z: env texel size u, w: env texel size v
+    float4 g_depth_mode;     // x: 1 = compare 1 - z with the game's depth (the game's buffer uses the other depth direction)
 };
 
 cbuffer Material : register(b1) {
@@ -166,7 +167,7 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
         float2 uv = i.pos.xy / g_screen.xy;
         int2 dp = int2(uv * g_screen.zw);
         float sd = g_scene_depth.Load(int3(dp, 0));
-        float z = i.pos.z;
+        float z = g_depth_mode.x > 0.5 ? 1.0 - i.pos.z : i.pos.z;
         if (g_flags.y > 0.5) {
             if (sd > 0.0 && z < sd * (1.0 - g_flags.w)) discard;
         } else {
@@ -231,7 +232,8 @@ struct FrameConstants {
     float flags[4];
     float sun[4];
     float env[4];
-    float pad[20]; // 256-byte alignment
+    float depth_mode[4];
+    float pad[16]; // 256-byte alignment
 };
 static_assert(sizeof(FrameConstants) == 256);
 
@@ -365,7 +367,63 @@ struct AvatarRenderer::Impl {
     struct Frame {
         ID3D12CommandAllocator* alloc{};
         uint64_t fence_value{0};
+        int probes{0}; // occlusion queries recorded in this frame (results read when the frame slot comes round again)
     };
+
+    // Depth self-check: every few frames the avatar is also drawn invisibly with occlusion queries, without the
+    // game's depth (all its pixels), against the game's depth as is, and against it with the other depth direction.
+    // The mode that leaves the avatar visible is used; if the game's depth hides nearly all of it either way the
+    // depth buffer is unusable and the check against it is switched off.
+    ID3D12QueryHeap* query_heap{};
+    ID3D12Resource* query_readback{};
+    int probe_counter{0};
+    struct ProbeSample {
+        uint64_t total, natural, flipped;
+    };
+    std::vector<ProbeSample> probe_samples;
+    int depth_mode{0}; // 0 natural, 1 flipped direction, 2 off (unusable)
+    ID3D12Resource* probed_depth{};
+    uint64_t last_pixels{0};
+    int empty_probes{0};
+    std::string check_status{"not measured yet"};
+
+    void evaluate_probe(const ProbeSample& p, bool with_depth) {
+        last_pixels = p.total;
+        empty_probes = p.total == 0 ? empty_probes + 1 : 0;
+        char buf[256];
+        if (!with_depth) {
+            std::snprintf(buf, sizeof buf, "avatar covers %llu pixels (scenery check off)", (unsigned long long)p.total);
+            check_status = buf;
+            return;
+        }
+        if (p.total >= 300) {
+            probe_samples.push_back(p);
+            if (probe_samples.size() > 16) probe_samples.erase(probe_samples.begin());
+        }
+        uint64_t t = 0, a = 0, b = 0;
+        for (const auto& s : probe_samples) {
+            t += s.total;
+            a += s.natural;
+            b += s.flipped;
+        }
+        const double va = t ? (double)a / (double)t : 1.0, vb = t ? (double)b / (double)t : 0.0;
+        const size_t n = probe_samples.size();
+        if (n >= 4) {
+            const int best = (vb > va + 0.2) ? 1 : 0;
+            const double bv = best ? vb : va;
+            if (bv >= 0.4) {
+                if (depth_mode != best) {
+                    depth_mode = best;
+                }
+            } else if (bv < 0.12 && n >= 12) {
+                depth_mode = 2;
+            }
+        }
+        static const char* names[] = {"on", "on (other depth direction)", "OFF: the game's depth buffer hid the whole avatar"};
+        std::snprintf(buf, sizeof buf, "avatar covers %llu pixels; visible with game depth %.0f%%, other direction %.0f%%; scenery check %s",
+                      (unsigned long long)p.total, va * 100.0, vb * 100.0, names[depth_mode]);
+        check_status = buf;
+    }
     Frame frames[kFrames];
     int frame_index{0};
     ID3D12GraphicsCommandList* cmd{};
@@ -468,6 +526,9 @@ struct AvatarRenderer::Impl {
         if (ring) ring->Unmap(0, nullptr);
         safe_release(ring);
         for (auto& t : bone_tex) safe_release(t);
+        safe_release(query_heap);
+        safe_release(query_readback);
+        for (auto& f : frames) f.probes = 0;
         safe_release(rtv_heap);
         safe_release(dsv_heap);
         safe_release(sampler_heap);
@@ -713,7 +774,7 @@ struct AvatarRenderer::Impl {
         d.RasterizerState.DepthClipEnable = TRUE;
 
         auto& bt = d.BlendState.RenderTarget[0];
-        bt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+        bt.RenderTargetWriteMask = (key & 32) ? 0 : (D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE);
         if (key & 2) {
             bt.BlendEnable = TRUE;
             bt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
@@ -766,6 +827,13 @@ struct AvatarRenderer::Impl {
         }
         fence_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 
+        {
+            D3D12_QUERY_HEAP_DESC qd{};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+            qd.Count = kFrames * 3;
+            if (FAILED(device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&query_heap))) query_heap = nullptr;
+            query_readback = create_buffer(device, kFrames * 3 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         ring = create_buffer(device, kUploadRingSize * kFrames, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         if (!ring) {
             status = "upload ring allocation failed";
@@ -1025,6 +1093,9 @@ AvatarRenderer::AvatarRenderer() : m{std::make_unique<Impl>()} {}
 AvatarRenderer::~AvatarRenderer() = default;
 
 const std::string& AvatarRenderer::status() const { return m->status; }
+std::string AvatarRenderer::check_status() const { return m->check_status; }
+uint64_t AvatarRenderer::visible_pixels() const { return m->last_pixels; }
+int AvatarRenderer::empty_probes() const { return m->empty_probes; }
 uint32_t AvatarRenderer::backbuffer_width() const { return m->bb_w; }
 uint32_t AvatarRenderer::backbuffer_height() const { return m->bb_h; }
 bool AvatarRenderer::has_model() const { return m->model_loaded; }
@@ -1195,6 +1266,19 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.fence->SetEventOnCompletion(fr.fence_value, s.fence_event);
         WaitForSingleObject(s.fence_event, 1000);
     }
+    if (fr.probes > 0 && s.query_readback) {
+        uint64_t* q = nullptr;
+        const SIZE_T off = (SIZE_T)s.frame_index * 3 * sizeof(uint64_t);
+        D3D12_RANGE rr{off, off + 3 * sizeof(uint64_t)};
+        if (SUCCEEDED(s.query_readback->Map(0, &rr, (void**)&q)) && q) {
+            const uint64_t* v = q + (size_t)s.frame_index * 3;
+            Impl::ProbeSample ps{v[0], fr.probes == 3 ? v[1] : v[0], fr.probes == 3 ? v[2] : 0};
+            D3D12_RANGE none{0, 0};
+            s.query_readback->Unmap(0, &none);
+            s.evaluate_probe(ps, fr.probes == 3);
+        }
+    }
+    fr.probes = 0;
     s.ring_head = 0;
     if (FAILED(fr.alloc->Reset()) || FAILED(s.cmd->Reset(fr.alloc, nullptr))) {
         return;
@@ -1222,8 +1306,16 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     } else {
         fc.screen[2] = fc.screen[3] = 1.0f;
     }
-    fc.flags[0] = (f.occlusion && s.bound_scene_depth) ? 1.0f : 0.0f;
-    fc.flags[1] = f.reverse_z ? 1.0f : 0.0f;
+    if (s.bound_scene_depth != s.probed_depth) {
+        // new depth buffer: measure again
+        s.probed_depth = s.bound_scene_depth;
+        s.probe_samples.clear();
+        s.depth_mode = 0;
+    }
+    const bool depth_usable = f.occlusion && s.bound_scene_depth;
+    fc.flags[0] = (depth_usable && s.depth_mode != 2) ? 1.0f : 0.0f;
+    fc.flags[1] = (f.reverse_z != (s.depth_mode == 1)) ? 1.0f : 0.0f;
+    fc.depth_mode[0] = s.depth_mode == 1 ? 1.0f : 0.0f;
     fc.flags[2] = (is_srgb_format(s.bb_format) || s.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 0.0f : 1.0f;
     fc.flags[3] = f.depth_bias;
     const bool game_light = f.game_light && s.ensure_env_targets() && s.get_env_pso();
@@ -1241,6 +1333,21 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     if (!cb || !bones) {
         s.cmd->Close();
         return;
+    }
+    // depth self-check constants: 0 = no game depth, 1 = game depth as is, 2 = other depth direction
+    const bool probe = s.query_heap && s.query_readback && (++s.probe_counter % 15) == 0;
+    const int probe_count = probe ? (depth_usable ? 3 : 1) : 0;
+    D3D12_GPU_VIRTUAL_ADDRESS probe_cb[3]{};
+    for (int i = 0; i < probe_count; ++i) {
+        FrameConstants pc = fc;
+        pc.flags[0] = i == 0 ? 0.0f : 1.0f;
+        pc.flags[1] = (f.reverse_z != (i == 2)) ? 1.0f : 0.0f;
+        pc.depth_mode[0] = i == 2 ? 1.0f : 0.0f;
+        probe_cb[i] = s.ring_alloc(&pc, sizeof(pc));
+        if (!probe_cb[i]) {
+            s.cmd->Close();
+            return;
+        }
     }
 
     // render target view for this back buffer
@@ -1335,6 +1442,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return queue_of(a) < queue_of(b); });
 
+    auto draw_prims = [&](uint32_t extra_key, bool opaque_only) {
     for (size_t oi : order) {
         const auto& p = s.prims[oi];
         const VrmMaterial def{};
@@ -1343,12 +1451,14 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         const int table = has_mat ? s.material_slots[p.material] : s.material_slots.back();
 
         const bool blend = mat.alpha_mode == AlphaMode::Blend;
+        if (opaque_only && blend) continue;
         uint32_t key = 0;
         if (!mat.double_sided) key |= 1;
         if (blend) key |= 2;
         if (!blend || mat.z_write) key |= 4;
         if (f.reverse_z) key |= 8;
         if (f.flip_winding) key |= 16;
+        key |= extra_key;
         ID3D12PipelineState* pso = s.pso(key);
         if (!pso) continue;
         s.cmd->SetPipelineState(pso);
@@ -1378,6 +1488,25 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.cmd->IASetIndexBuffer(&ibv);
         s.cmd->DrawIndexedInstanced(p.index_count, 1, 0, 0, 0);
     }
+    };
+
+    // depth self-check (invisible: no color writes), then clear our depth for the real draw
+    if (probe_count > 0) {
+        const UINT q0 = (UINT)s.frame_index * 3;
+        for (int i = 0; i < probe_count; ++i) {
+            s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+            s.cmd->SetGraphicsRootConstantBufferView(0, probe_cb[i]);
+            s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0 + i);
+            draw_prims(32, true);
+            s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0 + i);
+        }
+        s.cmd->ResolveQueryData(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0, (UINT)probe_count, s.query_readback,
+                                (UINT64)q0 * sizeof(uint64_t));
+        fr.probes = probe_count;
+        s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+        s.cmd->SetGraphicsRootConstantBufferView(0, cb);
+    }
+    draw_prims(0, false);
 
     D3D12_RESOURCE_BARRIER b1[2] = {transition(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, rest_state),
                                     transition(bone_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};

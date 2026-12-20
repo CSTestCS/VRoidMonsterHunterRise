@@ -262,11 +262,17 @@ bool Hunter::read_pose(SourcePose& out) {
     const size_t n = m_joints.size();
     out.pos.resize(n);
     out.rot.resize(n);
-    for (size_t i = 0; i < n; ++i) {
+    auto read = [&](size_t i) {
         void* j = m_joints[i];
-        if (j == nullptr) continue;
+        if (j == nullptr) return;
         out.pos[i] = as_vec3(re::invoke(jm.get_position, j));
         out.rot[i] = as_quat(re::invoke(jm.get_rotation, j));
+    };
+    if (m_needed.empty()) {
+        for (size_t i = 0; i < n; ++i) read(i);
+    } else {
+        for (int i : m_needed)
+            if (i >= 0 && (size_t)i < n) read((size_t)i);
     }
     return true;
 }
@@ -274,7 +280,11 @@ bool Hunter::read_pose(SourcePose& out) {
 std::vector<SkeletonJoint> Hunter::live_skeleton() {
     std::vector<SkeletonJoint> sk = m_skeleton;
     SourcePose pose;
-    if (!read_pose(pose) || pose.pos.size() != sk.size()) return sk;
+    const auto needed = std::move(m_needed);
+    m_needed.clear();
+    const bool ok = read_pose(pose);
+    m_needed = needed;
+    if (!ok || pose.pos.size() != sk.size()) return sk;
     const Quat inv = normalize(pose.root_rot).inverse();
     for (size_t i = 0; i < sk.size(); ++i) {
         sk[i].rest_pos = inv.rotate(pose.pos[i] - pose.root_pos);
@@ -287,7 +297,7 @@ std::vector<SkeletonJoint> Hunter::live_skeleton() {
 // MeshHider
 // ------------------------------------------------------------------------------------------------
 
-void MeshHider::scan(void* game_object, const Vec3& player_pos) {
+void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_scene) {
     const auto& jm = JointMethods::get();
     static void* mesh_type = re::system_type("via.render.Mesh");
     if (mesh_type == nullptr) mesh_type = re::system_type("via.render.Mesh");
@@ -327,9 +337,13 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos) {
     visit(root_tr, 0);
 
     // 2) body-part objects elsewhere in the scene that sit exactly on the player with their own full skeleton
-    std::vector<void*> extra;
-    scan_scene(player_pos, extra);
-    for (void* go : extra) add_go(go);
+    // (expensive: walks every mesh in the scene, so only done when the player appears and once a minute)
+    if (include_scene) {
+        std::vector<void*> extra;
+        scan_scene(player_pos, extra);
+        m_scene_gos = extra;
+    }
+    for (void* go : m_scene_gos) add_go(go);
 
     // un-hide meshes that are no longer meant to be hidden
     for (auto& old : m_entries) {
@@ -351,15 +365,18 @@ void MeshHider::scan_scene(const Vec3& player_pos, std::vector<void*>& out) {
     if (sm == nullptr || get_current_scene == nullptr || mesh_type == nullptr) return;
     void* scene = re::invoke(get_current_scene, sm).ptr();
     if (!re::is_managed(scene)) return;
+    static REFrameworkMethodHandle comp_get_go = re::find_method("via.Component", "get_GameObject");
+    static REFrameworkMethodHandle go_get_tr = re::find_method("via.GameObject", "get_Transform");
+    if (comp_get_go == nullptr || go_get_tr == nullptr) return;
     void* meshes = re::call(scene, "findComponents(System.Type)", mesh_type).ptr();
     const int n = std::min(re::array_count(meshes), 20000);
     for (int i = 0; i < n; ++i) {
-        void* mesh = re::array_element(meshes, i);
-        if (!re::is_managed(mesh)) continue;
-        void* go = re::call(mesh, "get_GameObject").ptr();
-        if (!re::is_managed(go)) continue;
-        void* tr = re::call(go, "get_Transform").ptr();
-        if (!re::is_managed(tr)) continue;
+        void* mesh = nullptr;
+        if (!re::safe_read((uintptr_t)meshes + 0x20 + (uintptr_t)i * sizeof(void*), mesh) || mesh == nullptr) continue;
+        void* go = re::invoke(comp_get_go, mesh).ptr();
+        if (go == nullptr) continue;
+        void* tr = re::invoke(go_get_tr, go).ptr();
+        if (tr == nullptr) continue;
         const auto pr = re::invoke(jm.transform_get_position, tr);
         if (!pr.ok) continue;
         const Vec3 p = as_vec3(pr);
@@ -403,14 +420,34 @@ void MeshHider::set_visible(void* mesh, bool visible) {
     }
 }
 
+bool MeshHider::is_visible(void* mesh) {
+    const auto r = re::call(mesh, m_mode == 1 ? "get_Enabled" : "get_DrawDefault");
+    return r.ok && r.boolean();
+}
+
 void MeshHider::apply(void* go, const Vec3& player_pos) {
     if (go == nullptr) return;
-    if (go != m_scanned_for || ++m_frames_since_scan > 90) {
-        if (go != m_scanned_for) restore();
+    bool reapply = m_reapply_every_frame;
+    // Rescan the player's own objects every 5 s (equipment changes); the whole scene only once a minute.
+    if (go != m_scanned_for || ++m_frames_since_scan > 300) {
+        const bool new_player = go != m_scanned_for;
+        if (new_player) restore();
         m_scanned_for = go;
         m_frames_since_scan = 0;
-        scan(go, player_pos);
+        const bool scene = new_player || ++m_frames_since_scene_scan >= 12;
+        if (scene) m_frames_since_scene_scan = 0;
+        scan(go, player_pos, scene);
+        reapply = true;
+    } else if (!m_entries.empty()) {
+        // Check one hidden mesh per frame; if the game showed it again, hide everything again (and from now on
+        // every frame).
+        auto& e = m_entries[m_check_index++ % m_entries.size()];
+        if (e.hide && re::is_managed(e.mesh) && is_visible(e.mesh)) {
+            reapply = true;
+            if (++m_reshown > 3) m_reapply_every_frame = true;
+        }
     }
+    if (!reapply) return;
     for (auto& e : m_entries) {
         if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, false);
     }
@@ -421,6 +458,7 @@ void MeshHider::restore() {
         if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, true);
     }
     m_entries.clear();
+    m_scene_gos.clear();
     m_scanned_for = nullptr;
 }
 
@@ -643,7 +681,7 @@ ID3D12Resource* SceneDepthFinder::find(uint32_t bw, uint32_t bh) {
         // prefer the aspect ratio of the back buffer
         if (bw && bh) {
             const double a = (double)d.Width / d.Height, b = (double)bw / bh;
-            if (std::abs(a - b) < 0.02) score *= 4;
+            if (std::abs(a - b) < 0.02) score *= 64; // a square shadow map must never beat the screen-shaped scene depth
         }
         if (score > best_score) {
             best_score = score;
@@ -717,7 +755,7 @@ float luminance(const Vec3& c) { return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.
 
 void GameSun::update() {
     if (m_cooldown-- > 0) return;
-    m_cooldown = 60;
+    m_cooldown = 240; // a scene-wide search: keep it rare
 
     SunSnapshot best;
     static REFrameworkMethodHandle get_current_scene = nullptr;

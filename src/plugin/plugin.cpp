@@ -30,7 +30,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.2.0";
+constexpr const char* kVersion = "1.2.1";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -256,6 +256,8 @@ struct State {
     std::atomic<uint32_t> bb_w{0}, bb_h{0};
     std::string gpu_error;
     std::string renderer_status;
+    std::string check_status;
+    int empty_probes{0};
 
     AvatarRenderer renderer; // render thread only
     uint64_t gpu_uploaded_id{0};
@@ -336,7 +338,17 @@ void write_status() {
     json s;
     s["version"] = kVersion;
     s["settings_rev"] = g->settings_rev;
-    s["avatars"] = list_avatars();
+    // the avatars folder is listed at most every few seconds (disk access)
+    {
+        static std::vector<std::string> avatars;
+        static ULONGLONG listed_at = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (listed_at == 0 || now - listed_at > 4000) {
+            avatars = list_avatars();
+            listed_at = now;
+        }
+        s["avatars"] = avatars;
+    }
     s["avatar_file"] = g->avatar.file;
     s["avatar_title"] = g->avatar.model ? g->avatar.model->title : "";
     s["avatar_author"] = g->avatar.model ? g->avatar.model->author : "";
@@ -367,6 +379,7 @@ void write_status() {
     {
         std::lock_guard lk{g->mtx};
         s["renderer"] = g->renderer_status;
+        s["avatar_check"] = g->check_status;
         s["gpu_error"] = g->gpu_error;
     }
     s["gpu_ready"] = g->gpu_ready_id.load() != 0 && g->gpu_ready_id.load() == g->avatar.id;
@@ -382,7 +395,12 @@ void write_status() {
         }
         s["mapping"] = m;
     }
-    write_file_atomic(g_data_dir / "status.json", s.dump(2));
+    // only touch the disk when something changed
+    std::string text = s.dump(2);
+    static std::string last;
+    if (text == last) return;
+    last = text;
+    write_file_atomic(g_data_dir / "status.json", text);
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -564,6 +582,7 @@ void on_begin_rendering() {
             if (live_rest) st.rt_notes.insert(st.rt_notes.begin(), "The game's rest pose was unusable; the hunter's pose at load time is used instead.");
             st.rt_notes.insert(st.rt_notes.begin(), "Hunter bones matched by " + st.map_method + " (" + std::to_string(sk.size()) + " joints).");
             if (!st.rt_ok) re::log_error("%s", st.rt_error.c_str());
+            st.hunter.set_needed_joints(st.rt_ok ? st.retargeter.used_joints() : std::vector<int>{});
             write_status();
         }
 
@@ -635,6 +654,11 @@ void on_begin_rendering() {
             } else {
                 set_stage("Preparing the avatar on the GPU (" + rs + ")");
             }
+        } else if ([&] {
+                       std::lock_guard lk{st.mtx};
+                       return st.empty_probes >= 4;
+                   }()) {
+            set_stage("The avatar is drawn but none of it lands on screen (camera or position problem); please send status.json");
         } else if (st.settings.hide_hunter && st.hider.hidden_count() == 0) {
             set_stage("Avatar is drawn, but none of the hunter's meshes were found to hide (see Hunter parts)");
         } else {
@@ -720,6 +744,8 @@ void on_present() {
     {
         std::lock_guard lk{st.mtx};
         st.renderer_status = st.renderer.status();
+        st.check_status = st.renderer.check_status();
+        st.empty_probes = st.renderer.empty_probes();
         if (st.gpu_wanted && st.gpu_wanted_id != st.gpu_uploaded_id) {
             upload = st.gpu_wanted;
             upload_id = st.gpu_wanted_id;

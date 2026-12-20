@@ -407,6 +407,72 @@ int main(int argc, char** argv) {
         ++fails;
     }
 
+    // 4) depth self-check: the renderer must keep a usable game depth, detect one stored in the other direction,
+    //    and stop using one that hides the whole avatar.
+    {
+        auto make_depth = [&](float clear) {
+            ID3D12Resource* res = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = W;
+            rd.Height = H;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R32_TYPELESS;
+            rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            D3D12_CLEAR_VALUE cv{};
+            cv.Format = DXGI_FORMAT_D32_FLOAT;
+            g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, __uuidof(ID3D12Resource),
+                                           (void**)&res);
+            D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+            dd.Format = DXGI_FORMAT_D32_FLOAT;
+            dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            auto dh = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+            g.dev->CreateDepthStencilView(res, &dd, dh);
+            g.begin();
+            g.cmd->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, clear, 0, 0, nullptr);
+            auto b = tr(res, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            g.cmd->ResourceBarrier(1, &b);
+            g.submit();
+            g.wait();
+            return res;
+        };
+        struct Case {
+            const char* name;
+            ID3D12Resource* depth;
+            const char* expect;
+        } cases[] = {
+            {"usable depth (wall in one corner)", scene_depth, "scenery check on;"},
+            {"depth in the other direction", make_depth(1.0f), "scenery check on (other depth direction)"},
+            {"depth that hides everything", make_depth(0.5f), "scenery check OFF"},
+        };
+        f.game_light = false;
+        f.occlusion = true;
+        for (auto& c : cases) {
+            f.scene_depth = c.depth;
+            for (int i = 0; i < 15 * 14; ++i) r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            const std::string st = r.check_status() + ";";
+            const bool ok = st.find(c.expect) != std::string::npos;
+            std::printf("depth check, %s: %s%s\n", c.name, r.check_status().c_str(), ok ? "" : "  <-- FAIL");
+            if (!ok) ++fails;
+        }
+        // the final image with the unusable depth must still show the avatar
+        clear_backbuffer(g, rtv_heap);
+        r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+        g.wait();
+        const float def_bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+        const double l = mean_changed_luma(g, def_bg);
+        std::printf("avatar visible after the unusable depth was dropped: mean luma %.1f\n", l);
+        if (!(l > 1.0)) {
+            std::printf("FAIL: avatar not drawn\n");
+            ++fails;
+        }
+    }
+
     std::printf("renderer status: %s\n", r.status().c_str());
     std::printf(fails ? "FAIL\n" : "done\n");
     r.clear_model();

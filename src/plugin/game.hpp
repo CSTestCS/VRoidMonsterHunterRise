@@ -36,6 +36,8 @@ public:
     // The skeleton with its current (animated) pose, relative to the player's root, as the rest pose. Used when the
     // game's stored rest pose is unusable.
     std::vector<SkeletonJoint> live_skeleton();
+    // Restrict read_pose() to these joints (empty = all).
+    void set_needed_joints(const std::vector<int>& joints) { m_needed = joints; }
 
     void* game_object() const { return m_game_object; }
     void* transform() const { return m_transform; }
@@ -57,6 +59,7 @@ private:
     std::vector<void*> m_joints;
     std::vector<SkeletonJoint> m_skeleton;
     uint64_t m_skeleton_id{0};
+    std::vector<int> m_needed;
 };
 
 // Hides (and restores) the hunter's own meshes, keeping weapons/kinsects etc. visible.
@@ -77,7 +80,8 @@ public:
     const std::string& method() const { return m_method_name; }
 
 private:
-    void scan(void* game_object, const Vec3& player_pos);
+    void scan(void* game_object, const Vec3& player_pos, bool include_scene);
+    bool is_visible(void* mesh);
     void scan_scene(const Vec3& player_pos, std::vector<void*>& found_gos);
     void set_visible(void* mesh, bool visible);
 
@@ -86,10 +90,15 @@ private:
         bool hide;
     };
     std::vector<Entry> m_entries;
+    std::vector<void*> m_scene_gos;
     std::vector<std::pair<std::string, bool>> m_scan_names;
     std::vector<std::string> m_keep;
     void* m_scanned_for{nullptr};
     int m_frames_since_scan{0};
+    int m_frames_since_scene_scan{0};
+    size_t m_check_index{0};
+    bool m_reapply_every_frame{false};
+    int m_reshown{0};
     bool m_hide_shadows{false};
     int m_mode{-1}; // 0 = set_DrawDefault, 1 = set_Enabled
     std::string m_method_name;

@@ -53,6 +53,17 @@ public:
 
     const HumanMap& map() const { return m_map; }
     bool sides_swapped() const { return m_sides_swapped; }
+    // Skeleton joints whose pose update() reads (the rest can be skipped when reading the game's pose).
+    std::vector<int> used_joints() const {
+        std::vector<int> out;
+        for (int j : m_map)
+            if (j >= 0) out.push_back(j);
+        for (const auto& [a, b] : m_chain_segments) {
+            out.push_back(a);
+            out.push_back(b);
+        }
+        return out;
+    }
     float base_scale() const { return m_base_scale; }
     float last_scale() const { return m_last_scale; }
     size_t spring_joint_count() const { return m_sj.size(); }

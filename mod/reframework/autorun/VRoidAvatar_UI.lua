@@ -158,6 +158,7 @@ re.on_draw_ui(function()
     if status.gpu_error and status.gpu_error ~= "" then imgui.text_colored("  " .. status.gpu_error, 0xFF4040FF) end
     imgui.text("  Hunter: " .. (status.hunter_found and (tostring(status.hunter_joints) .. " bones") or "not found"))
     if status.hunter_search then imgui.text("  Hunter search: " .. tostring(status.hunter_search)) end
+    if status.avatar_check and status.avatar_check ~= "" then imgui.text("  Avatar on screen: " .. tostring(status.avatar_check)) end
     if status.bone_matching and status.bone_matching ~= "" then imgui.text("  Bones matched by: " .. tostring(status.bone_matching)) end
     if status.hidden_meshes then
         imgui.text("  Hunter parts hidden: " .. tostring(status.hidden_meshes) ..
