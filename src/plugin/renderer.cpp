@@ -593,7 +593,7 @@ struct AvatarRenderer::Impl {
         d.SampleMask = 0xFFFFFFFF;
         d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        d.RasterizerState.DepthClipEnable = TRUE;
+        d.RasterizerState.DepthClipEnable = FALSE; // the game projection may map depth outside 0..1; clamp instead of dropping
         auto& bt = d.BlendState.RenderTarget[0];
         bt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         bt.SrcBlend = D3D12_BLEND_ONE;
@@ -771,7 +771,7 @@ struct AvatarRenderer::Impl {
         d.RasterizerState.CullMode = (key & 1) ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
         // glTF front faces are counter-clockwise; the game's projection keeps handedness.
         d.RasterizerState.FrontCounterClockwise = (key & 16) ? FALSE : TRUE;
-        d.RasterizerState.DepthClipEnable = TRUE;
+        d.RasterizerState.DepthClipEnable = FALSE; // the game projection may map depth outside 0..1; clamp instead of dropping
 
         auto& bt = d.BlendState.RenderTarget[0];
         bt.RenderTargetWriteMask = (key & 32) ? 0 : (D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE);
@@ -1497,7 +1497,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
             s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
             s.cmd->SetGraphicsRootConstantBufferView(0, probe_cb[i]);
             s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0 + i);
-            draw_prims(32, true);
+            draw_prims(32, false);
             s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0 + i);
         }
         s.cmd->ResolveQueryData(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q0, (UINT)probe_count, s.query_readback,

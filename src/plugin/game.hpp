@@ -18,6 +18,12 @@ struct CameraSnapshot {
     Mat4 view{};
     Mat4 proj{};
     Vec3 position{};
+    // the camera's own transform and lens (used to cross-check / rebuild the matrices)
+    bool have_transform{false};
+    Vec3 tr_pos{};
+    Quat tr_rot{};
+    float fov{0};      // degrees
+    float near_clip{0};
 };
 
 // Locates the local player's hunter and reads its skeleton.

@@ -492,6 +492,35 @@ CameraSnapshot read_camera() {
     for (float f : c.view.m) if (!std::isfinite(f)) return c;
     c.position = c.view.inverse().get_translation();
     c.valid = true;
+
+    void* go = re::call(cam, "get_GameObject").ptr();
+    void* tr = re::is_managed(go) ? re::call(go, "get_Transform").ptr() : nullptr;
+    if (re::is_managed(tr)) {
+        const auto& jm = JointMethods::get();
+        const auto tp = re::invoke(jm.transform_get_position, tr);
+        const auto trr = re::invoke(jm.transform_get_rotation, tr);
+        if (tp.ok && trr.ok) {
+            c.tr_pos = as_vec3(tp);
+            c.tr_rot = as_quat(trr);
+            c.have_transform = std::isfinite(c.tr_pos.x) && std::isfinite(c.tr_pos.y) && std::isfinite(c.tr_pos.z);
+        }
+    }
+    {
+        // a float may come back as float or as double depending on the REFramework version
+        auto read_float = [&](const char* name, float lo, float hi) {
+            const auto r = re::call(cam, name);
+            if (!r.ok) return 0.0f;
+            float f = 0;
+            std::memcpy(&f, r.bytes, 4);
+            if (std::isfinite(f) && f > lo && f < hi) return f;
+            double d = 0;
+            std::memcpy(&d, r.bytes, 8);
+            if (std::isfinite(d) && d > lo && d < hi) return (float)d;
+            return 0.0f;
+        };
+        c.fov = read_float("get_FOV", 1.0f, 179.0f);
+        c.near_clip = read_float("get_NearClipPlane", 1e-4f, 10.0f);
+    }
     return c;
 }
 

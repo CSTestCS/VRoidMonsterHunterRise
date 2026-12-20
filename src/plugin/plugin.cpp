@@ -2,6 +2,7 @@
 //
 // Game thread  (pre "BeginRendering"): settings, hunter skeleton, retargeting, camera, depth lookup, mesh hiding.
 // Render thread (on_present):           D3D12 upload + drawing of the avatar into the back buffer.
+#include <algorithm>
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -30,7 +31,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.2.1";
+constexpr const char* kVersion = "1.2.2";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -258,6 +259,11 @@ struct State {
     std::string renderer_status;
     std::string check_status;
     int empty_probes{0};
+    int cam_choice{0};
+    bool cam_locked{false};
+    int cam_miss{0};
+    int cam_debug_tick{0};
+    json cam_debug;
 
     AvatarRenderer renderer; // render thread only
     uint64_t gpu_uploaded_id{0};
@@ -366,6 +372,7 @@ void write_status() {
     s["notes"] = g->rt_notes;
     s["scale"] = g->rt_ok ? g->retargeter.last_scale() : 0.0f;
     s["depth"] = g->depth.status();
+    s["camera"] = g->cam_debug;
     {
         const auto& sun = g->sun.get();
         s["sun"] = json{{"found", sun.valid},
@@ -472,6 +479,75 @@ bool is_reverse_z(const Mat4& proj) {
     }
     if (std::fabs(a[3]) < 1e-6f || std::fabs(b[3]) < 1e-6f) return true;
     return a[2] / a[3] > b[2] / b[3];
+}
+
+using H = HumanBone;
+
+// ---- camera calibration ----
+// The game's view / projection matrices are read raw; their memory layout (row or column order, view or camera
+// world matrix) is checked against the hunter: in third person the hunter is on screen nearly all the time.
+// Every interpretation is tried, plus a camera built from the camera object's transform and field of view, and the
+// first one that puts the hunter on screen is kept until it stops doing so for a while.
+Mat4 transposed(const Mat4& a) {
+    Mat4 r;
+    for (int c = 0; c < 4; ++c)
+        for (int rr = 0; rr < 4; ++rr) r.at(c, rr) = a.at(rr, c);
+    return r;
+}
+
+Mat4 reverse_infinite_proj(float fovy_rad, float aspect, float znear) {
+    Mat4 p;
+    for (float& v : p.m) v = 0;
+    const float f = 1.0f / std::tan(fovy_rad * 0.5f);
+    p.at(0, 0) = f / aspect;
+    p.at(1, 1) = f;
+    p.at(2, 3) = -1.0f;
+    p.at(3, 2) = znear;
+    return p;
+}
+
+struct CamCandidate {
+    std::string name;
+    Mat4 view, proj;
+};
+
+std::vector<CamCandidate> camera_candidates(const CameraSnapshot& c, float aspect) {
+    std::vector<CamCandidate> out;
+    const Mat4 ps[2] = {c.proj, transposed(c.proj)};
+    const Mat4 vs[4] = {c.view, transposed(c.view), c.view.inverse(), transposed(c.view).inverse()};
+    const char* pn[2] = {"proj", "proj^T"};
+    const char* vn[4] = {"view", "view^T", "view^-1", "(view^T)^-1"};
+    for (int v = 0; v < 4; ++v)
+        for (int p = 0; p < 2; ++p) out.push_back({std::string{pn[p]} + " * " + vn[v], vs[v], ps[p]});
+    if (c.have_transform && c.fov > 0) {
+        const Mat4 view = Mat4::trs(c.tr_pos, c.tr_rot, {1, 1, 1}).inverse();
+        const float n = c.near_clip > 0 ? c.near_clip : 0.1f;
+        const float fov = c.fov * 3.14159265f / 180.0f;
+        out.push_back({"camera transform, vertical FOV", view, reverse_infinite_proj(fov, aspect, n)});
+        const float vfov = 2.0f * std::atan(std::tan(fov * 0.5f) / std::max(aspect, 0.1f));
+        out.push_back({"camera transform, horizontal FOV", view, reverse_infinite_proj(vfov, aspect, n)});
+    }
+    return out;
+}
+
+// x, y in NDC and depth, or false when behind the camera
+bool project(const Mat4& vp, const Vec3& p, float ndc[3]) {
+    float o[4];
+    vp.transform4(p, o);
+    if (!(o[3] > 0.01f) || !std::isfinite(o[3])) return false;
+    ndc[0] = o[0] / o[3];
+    ndc[1] = o[1] / o[3];
+    ndc[2] = o[2] / o[3];
+    return std::isfinite(ndc[0]) && std::isfinite(ndc[1]) && std::isfinite(ndc[2]);
+}
+
+bool on_screen(const Mat4& vp, const std::vector<Vec3>& pts) {
+    for (const auto& p : pts) {
+        float n[3];
+        if (!project(vp, p, n)) return false;
+        if (std::fabs(n[0]) > 1.2f || std::fabs(n[1]) > 1.2f || n[2] < -0.05f || n[2] > 1.05f) return false;
+    }
+    return !pts.empty();
 }
 
 void restore_hunter() {
@@ -626,6 +702,73 @@ void on_begin_rendering() {
             return;
         }
 
+        // pick the camera interpretation that shows the hunter (see camera_candidates)
+        Mat4 cam_view = cam.view, cam_proj = cam.proj;
+        {
+            const float aspect = (st.bb_w.load() && st.bb_h.load()) ? (float)st.bb_w.load() / (float)st.bb_h.load() : 16.0f / 9.0f;
+            const auto cands = camera_candidates(cam, aspect);
+            std::vector<Vec3> pts;
+            const auto& map = st.retargeter.map();
+            for (H b : {H::Hips, H::Head}) {
+                const int j = map[(size_t)b];
+                if (j >= 0 && (size_t)j < pose.pos.size()) pts.push_back(pose.pos[j]);
+            }
+            const int cur = std::clamp(st.cam_choice, 0, (int)cands.size() - 1);
+            const bool cur_ok = on_screen(cands[cur].proj * cands[cur].view, pts);
+            st.cam_miss = cur_ok ? 0 : st.cam_miss + 1;
+            if (!st.cam_locked || st.cam_miss > 45) {
+                for (int i = 0; i < (int)cands.size(); ++i) {
+                    if (on_screen(cands[i].proj * cands[i].view, pts)) {
+                        if (i != st.cam_choice || !st.cam_locked) re::log_info("Camera: using %s", cands[i].name.c_str());
+                        st.cam_choice = i;
+                        st.cam_locked = true;
+                        st.cam_miss = 0;
+                        break;
+                    }
+                }
+            }
+            const auto& use = cands[std::clamp(st.cam_choice, 0, (int)cands.size() - 1)];
+            cam_view = use.view;
+            cam_proj = use.proj;
+            // diagnostics for status.json
+            if (++st.cam_debug_tick >= 30) {
+                st.cam_debug_tick = 0;
+                json d;
+                d["using"] = use.name;
+                d["found_a_match"] = st.cam_locked;
+                d["fov"] = cam.fov;
+                d["near"] = cam.near_clip;
+                d["camera_object_pos"] = {cam.tr_pos.x, cam.tr_pos.y, cam.tr_pos.z};
+                d["camera_pos_from_view"] = {cam.position.x, cam.position.y, cam.position.z};
+                d["player_pos"] = {pose.root_pos.x, pose.root_pos.y, pose.root_pos.z};
+                if (!pts.empty()) d["hunter_hips"] = {pts[0].x, pts[0].y, pts[0].z};
+                if (st.avatar.model) {
+                    const int hb = st.avatar.model->bone(H::Hips);
+                    if (hb >= 0 && (size_t)hb < st.retargeter.node_world().size()) {
+                        const Vec3 a = st.retargeter.node_world()[hb].get_translation();
+                        d["avatar_hips"] = {a.x, a.y, a.z};
+                    }
+                }
+                {
+                    int bad = 0;
+                    for (const auto& m : st.palette)
+                        for (float v : m.m) bad += std::isfinite(v) ? 0 : 1;
+                    d["avatar_nonfinite_values"] = bad;
+                }
+                d["view_raw"] = std::vector<float>(cam.view.m, cam.view.m + 16);
+                d["proj_raw"] = std::vector<float>(cam.proj.m, cam.proj.m + 16);
+                json cj = json::array();
+                for (const auto& c : cands) {
+                    float n[3]{};
+                    const bool f = !pts.empty() && project(c.proj * c.view, pts[0], n);
+                    cj.push_back(json{{"name", c.name}, {"hips_on_screen", on_screen(c.proj * c.view, pts)},
+                                      {"hips_ndc", f ? json{n[0], n[1], n[2]} : json("behind camera")}});
+                }
+                d["candidates"] = cj;
+                st.cam_debug = d;
+            }
+        }
+
         if (st.settings.occlusion) st.depth.update(st.bb_w.load(), st.bb_h.load());
 
         // Only hide the hunter once the avatar can actually be drawn.
@@ -658,7 +801,7 @@ void on_begin_rendering() {
                        std::lock_guard lk{st.mtx};
                        return st.empty_probes >= 4;
                    }()) {
-            set_stage("The avatar is drawn but none of it lands on screen (camera or position problem); please send status.json");
+            set_stage("The avatar is drawn but none of it lands on screen (camera or position problem); please send status.json (it includes camera details)");
         } else if (st.settings.hide_hunter && st.hider.hidden_count() == 0) {
             set_stage("Avatar is drawn, but none of the hunter's meshes were found to hide (see Hunter parts)");
         } else {
@@ -669,9 +812,9 @@ void on_begin_rendering() {
 
         FrameData fd;
         fd.draw = gpu_ready;
-        fd.view_proj = cam.proj * cam.view;
-        fd.camera_pos = cam.position;
-        fd.reverse_z = is_reverse_z(cam.proj);
+        fd.view_proj = cam_proj * cam_view;
+        fd.camera_pos = cam_view.inverse().get_translation();
+        fd.reverse_z = is_reverse_z(cam_proj);
         fd.palette = st.palette;
         fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
         fd.occlusion = st.settings.occlusion;
@@ -682,7 +825,7 @@ void on_begin_rendering() {
         fd.depth_bias = st.settings.depth_bias;
         {
             // default: light from above, slightly behind and to the left of the camera
-            const Mat4 inv_view = cam.view.inverse();
+            const Mat4 inv_view = cam_view.inverse();
             const Vec3 right = normalize(inv_view.transform_dir({1, 0, 0}));
             const Vec3 back = normalize(inv_view.transform_dir({0, 0, 1}));
             Vec3 dir = normalize(Vec3{0, 1, 0} * 0.8f + back * 0.55f - right * 0.3f);
