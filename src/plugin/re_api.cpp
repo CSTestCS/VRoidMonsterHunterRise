@@ -135,6 +135,11 @@ bool is_a(void* managed, const char* name) {
 
 void* managed_singleton(const char* name) { return sdk()->functions->get_managed_singleton(name); }
 void* native_singleton(const char* name) { return sdk()->functions->get_native_singleton(name); }
+void* type_instance(const char* type_name) {
+    auto t = find_type(type_name);
+    return t ? sdk()->type_definition->get_instance(t) : nullptr;
+}
+
 void* system_type(const char* name) { return sdk()->functions->typeof_(name); }
 
 std::string read_string(void* s) {

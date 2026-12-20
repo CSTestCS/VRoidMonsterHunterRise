@@ -61,6 +61,14 @@ end
 re.on_draw_ui(function()
     if not imgui.tree_node("VRoid Avatar") then return end
 
+    -- what the mod is doing right now
+    if not status.version then
+        imgui.text_colored("Plugin NOT LOADED: VRoidAvatar.dll must be in <game>\\reframework\\plugins", 0xFF4040FF)
+    elseif status.stage then
+        local active = string.sub(status.stage, 1, 6) == "Active"
+        imgui.text_colored((active and "OK: " or "Status: ") .. status.stage, active and 0xFF40FF40 or 0xFF40C0FF)
+    end
+
     checkbox("Show avatar (" .. tostring(settings.toggle_key) .. ")", "enabled", "Toggle in-game with the " .. tostring(settings.toggle_key) .. " key")
 
     -- avatar picker
@@ -148,7 +156,13 @@ re.on_draw_ui(function()
     if status.loading then imgui.text("  Loading avatar...") end
     if status.load_error and status.load_error ~= "" then imgui.text_colored("  " .. status.load_error, 0xFF4040FF) end
     if status.gpu_error and status.gpu_error ~= "" then imgui.text_colored("  " .. status.gpu_error, 0xFF4040FF) end
-    imgui.text("  Hunter: " .. (status.hunter_found and (tostring(status.hunter_joints) .. " bones") or "not in game yet"))
+    imgui.text("  Hunter: " .. (status.hunter_found and (tostring(status.hunter_joints) .. " bones") or "not found"))
+    if status.hunter_search then imgui.text("  Hunter search: " .. tostring(status.hunter_search)) end
+    if status.bone_matching and status.bone_matching ~= "" then imgui.text("  Bones matched by: " .. tostring(status.bone_matching)) end
+    if status.hidden_meshes then
+        imgui.text("  Hunter parts hidden: " .. tostring(status.hidden_meshes) ..
+            ((status.hide_method and status.hide_method ~= "") and (" (" .. status.hide_method .. ")") or ""))
+    end
     if status.retarget_error and status.retarget_error ~= "" then imgui.text_colored("  " .. status.retarget_error, 0xFF4040FF) end
     if status.retarget_ok then imgui.text(string.format("  Scale: %.3f", status.scale or 0)) end
     imgui.text("  Renderer: " .. tostring(status.renderer or "?"))

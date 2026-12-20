@@ -36,13 +36,20 @@ public:
 
     void* game_object() const { return m_game_object; }
     void* transform() const { return m_transform; }
+    void* skeleton_transform() const { return m_skel_transform; }
+    // What was found (for the status report)
+    const std::string& diagnosis() const { return m_diag; }
 
 private:
     bool rebuild_skeleton(void* transform);
+    void* find_skeleton_transform(void* root, int& best_count, std::string& where);
 
     void* m_player{nullptr};
     void* m_game_object{nullptr};
-    void* m_transform{nullptr};
+    void* m_transform{nullptr};      // player root transform (position / facing)
+    void* m_skel_transform{nullptr}; // transform that owns the body joints (root or a child)
+    int m_search_cooldown{0};
+    std::string m_diag{"not searched yet"};
     void* m_joints_array{nullptr};
     std::vector<void*> m_joints;
     std::vector<SkeletonJoint> m_skeleton;
@@ -55,16 +62,20 @@ public:
     void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) { m_keep = lowercase_substrings; }
     void set_hide_shadows(bool v) { m_hide_shadows = v; }
 
-    // Called every frame while the avatar is shown. Rescans the hierarchy periodically.
-    void apply(void* player_game_object);
+    // Called every frame while the avatar is shown. Rescans periodically: the player's hierarchy plus any mesh in the
+    // scene that sits on the player and is skinned to a full skeleton (body parts that are not children of the player).
+    void apply(void* player_game_object, const Vec3& player_pos);
     // Restores everything hidden by apply()
     void restore();
 
     // Names of mesh-carrying game objects found under the player, with their hidden state (for the UI / logs)
     const std::vector<std::pair<std::string, bool>>& last_scan() const { return m_scan_names; }
+    int hidden_count() const;
+    const std::string& method() const { return m_method_name; }
 
 private:
-    void scan(void* game_object);
+    void scan(void* game_object, const Vec3& player_pos);
+    void scan_scene(const Vec3& player_pos, std::vector<void*>& found_gos);
     void set_visible(void* mesh, bool visible);
 
     struct Entry {
@@ -77,6 +88,8 @@ private:
     void* m_scanned_for{nullptr};
     int m_frames_since_scan{0};
     bool m_hide_shadows{false};
+    int m_mode{-1}; // 0 = set_DrawDefault, 1 = set_Enabled
+    std::string m_method_name;
 };
 
 CameraSnapshot read_camera();

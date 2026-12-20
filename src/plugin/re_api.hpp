@@ -59,6 +59,7 @@ bool is_a(void* managed, const char* type_name);
 
 void* managed_singleton(const char* name);
 void* native_singleton(const char* name);
+void* type_instance(const char* type_name); // TypeDefinition::get_instance (native singletons)
 void* system_type(const char* name); // System.Type for getComponent
 
 std::string read_string(void* system_string); // System.String -> UTF-8

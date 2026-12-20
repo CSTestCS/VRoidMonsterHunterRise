@@ -279,6 +279,53 @@ int main(int argc, char** argv) {
         CHECK(r2.sides_swapped(), "mirrored names not detected");
     }
 
+    // Unrecognizable joint names: the shape-based mapping must find the same body parts
+    {
+        FakeSkeleton anon = fk;
+        for (size_t i = 0; i < anon.joints.size(); ++i) anon.joints[i].name = "bone_" + std::to_string(1000 + (i * 7919) % 997);
+        std::string method;
+        const HumanMap gm = auto_map_skeleton(anon.joints, &method);
+        std::printf("  anonymous skeleton mapped by: %s\n", method.c_str());
+        CHECK(method == "shape", "shape-based mapping not used for unnamed bones");
+        const std::pair<HumanBone, const char*> expect[] = {
+            {HumanBone::Hips, "Hip"},           {HumanBone::Head, "Head"},           {HumanBone::Neck, "Neck_0"},
+            {HumanBone::LeftUpperLeg, "L_Thigh"}, {HumanBone::LeftLowerLeg, "L_Knee"}, {HumanBone::LeftFoot, "L_Foot"},
+            {HumanBone::LeftToes, "L_Toe"},     {HumanBone::RightUpperLeg, "R_Thigh"}, {HumanBone::RightLowerLeg, "R_Knee"},
+            {HumanBone::RightFoot, "R_Foot"},   {HumanBone::LeftShoulder, "L_Shoulder"}, {HumanBone::LeftUpperArm, "L_UpperArm"},
+            {HumanBone::LeftLowerArm, "L_Forearm"}, {HumanBone::LeftHand, "L_Hand"}, {HumanBone::RightUpperArm, "R_UpperArm"},
+            {HumanBone::RightLowerArm, "R_Forearm"}, {HumanBone::RightHand, "R_Hand"}};
+        for (const auto& [b, name] : expect) {
+            const int got = gm[(size_t)b];
+            CHECK(got == fk.idx.at(name), "shape mapping: %s -> %s, expected %s", std::string{human_bone_name(b)}.c_str(),
+                  got >= 0 ? fk.joints[got].name.c_str() : "(none)", name);
+        }
+        // and it retargets correctly
+        Retargeter ra;
+        std::vector<std::string> na;
+        CHECK(ra.setup(m, anon.joints, gm, err, na), "anonymous setup failed: %s", err.c_str());
+        auto posed2 = fk.rest_pose(root_pos, root_rot);
+        fk.rotate_subtree(posed2, fk.idx["L_UpperArm"], Quat::axis_angle({0, 0, 1}, 1.2f));
+        fk.rotate_subtree(posed2, fk.idx["R_Thigh"], Quat::axis_angle({1, 0, 0}, -0.8f));
+        std::vector<Mat4> pa;
+        for (int i = 0; i < 50; ++i) ra.update(posed2, settings, pa);
+        auto apos = [&](HumanBone b) { return ra.node_world()[m.bone(b)].get_translation(); };
+        const float d1 = angle_deg(apos(HumanBone::LeftLowerArm) - apos(HumanBone::LeftUpperArm),
+                                   posed2.pos[fk.idx["L_Forearm"]] - posed2.pos[fk.idx["L_UpperArm"]]);
+        const float d2 = angle_deg(apos(HumanBone::RightLowerLeg) - apos(HumanBone::RightUpperLeg),
+                                   posed2.pos[fk.idx["R_Knee"]] - posed2.pos[fk.idx["R_Thigh"]]);
+        std::printf("  anonymous skeleton posed limb diffs: arm %.2f deg, leg %.2f deg\n", d1, d2);
+        CHECK(d1 < 1.0f && d2 < 1.0f, "anonymous skeleton retargets wrong");
+        // same, facing along X
+        FakeSkeleton turned = anon;
+        for (auto& j : turned.joints) j.rest_pos = {-j.rest_pos.z, j.rest_pos.y, j.rest_pos.x};
+        std::string m2;
+        const HumanMap tm = auto_map_skeleton(turned.joints, &m2);
+        CHECK(m2 == "shape" && tm[(size_t)HumanBone::LeftLowerArm] >= 0 && tm[(size_t)HumanBone::RightLowerLeg] >= 0,
+              "shape mapping fails for a skeleton facing along X (%s)", m2.c_str());
+        std::string why;
+        CHECK(mapping_plausible(auto_map_skeleton(fk.joints), fk.joints, &why), "named mapping implausible: %s", why.c_str());
+    }
+
     // ---- spring bone physics ----
     if (!m.springs.empty()) {
         std::printf("  springs: %zu chains, %zu simulated joints, %zu colliders\n", m.springs.size(), rt.spring_joint_count(), m.colliders.size());

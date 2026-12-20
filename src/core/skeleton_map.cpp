@@ -1,5 +1,7 @@
 #include "skeleton_map.hpp"
 
+#include <cmath>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -410,9 +412,252 @@ private:
 
 } // namespace
 
-HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints) {
+bool mapping_plausible(const HumanMap& map, const std::vector<SkeletonJoint>& joints, std::string* why) {
+    using H = HumanBone;
+    auto fail = [&](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    const H required[] = {H::Hips, H::Head, H::LeftUpperArm, H::LeftLowerArm, H::LeftHand, H::RightUpperArm, H::RightLowerArm,
+                          H::RightHand, H::LeftUpperLeg, H::LeftLowerLeg, H::LeftFoot, H::RightUpperLeg, H::RightLowerLeg, H::RightFoot};
+    for (auto r : required) {
+        const int j = map[(size_t)r];
+        if (j < 0 || j >= (int)joints.size()) return fail(std::string{"missing "} + std::string{human_bone_name(r)});
+    }
+    auto P = [&](H b) { return joints[map[(size_t)b]].rest_pos; };
+    float min_y = 1e9f, max_y = -1e9f;
+    for (const auto& j : joints) {
+        min_y = std::min(min_y, j.rest_pos.y);
+        max_y = std::max(max_y, j.rest_pos.y);
+    }
+    const float h = max_y - min_y;
+    if (h < 0.2f) return fail("skeleton has no height");
+    if (!(P(H::Head).y > P(H::Hips).y + 0.15f * h)) return fail("head not above hips");
+    for (int side = 0; side < 2; ++side) {
+        const H up = side ? H::RightUpperLeg : H::LeftUpperLeg, lo = side ? H::RightLowerLeg : H::LeftLowerLeg,
+                ft = side ? H::RightFoot : H::LeftFoot;
+        if (!(P(up).y > P(lo).y && P(lo).y > P(ft).y)) return fail("leg joints not ordered top to bottom");
+        if (P(ft).y > min_y + 0.25f * h) return fail("feet not near the ground");
+        if (P(H::Hips).y < P(lo).y) return fail("hips below the knees");
+    }
+    if (length(P(H::LeftHand) - P(H::RightHand)) < 0.15f * h) return fail("both hands at the same place");
+    if (length(P(H::LeftFoot) - P(H::RightFoot)) < 0.03f * h) return fail("both feet at the same place");
+    // left and right limbs must be on opposite sides of the body
+    const Vec3 hips = P(H::Hips);
+    const Vec3 lr = P(H::LeftUpperArm) - P(H::RightUpperArm);
+    if (dot(P(H::LeftHand) - hips, lr) * dot(P(H::RightHand) - hips, lr) > 0) return fail("both hands on one side");
+    if (dot(P(H::LeftFoot) - hips, lr) * dot(P(H::RightFoot) - hips, lr) > 0) return fail("both feet on one side");
+    return true;
+}
+
+HumanMap geometric_map_skeleton(const std::vector<SkeletonJoint>& J) {
+    using H = HumanBone;
+    HumanMap map;
+    map.fill(-1);
+    const int n = (int)J.size();
+    if (n < 15) return map;
+
+    std::vector<std::vector<int>> children(n);
+    for (int i = 0; i < n; ++i)
+        if (J[i].parent >= 0 && J[i].parent < n) children[J[i].parent].push_back(i);
+    auto ancestors = [&](int i) {
+        std::vector<int> a;
+        for (int k = i, guard = 0; k >= 0 && guard <= n; k = J[k].parent, ++guard) a.push_back(k);
+        return a; // i ... root
+    };
+    auto lca = [&](int a, int b) {
+        const auto aa = ancestors(a);
+        const auto bb = ancestors(b);
+        for (int x : aa)
+            for (int y : bb)
+                if (x == y) return x;
+        return -1;
+    };
+    // path from `from` (exclusive) down to `to` (inclusive); empty if `from` is not an ancestor of `to`
+    auto path = [&](int from, int to) {
+        std::vector<int> p;
+        for (int k = to, guard = 0; k >= 0 && guard <= n; k = J[k].parent, ++guard) {
+            if (k == from) {
+                std::reverse(p.begin(), p.end());
+                return p;
+            }
+            p.push_back(k);
+        }
+        return std::vector<int>{};
+    };
+    auto pos = [&](int i) { return J[i].rest_pos; };
+    // the joint in chain[lo..hi) whose distance to a and b is most balanced
+    auto middle = [&](const std::vector<int>& c, size_t lo, size_t hi, const Vec3& a, const Vec3& b) {
+        int best = -1;
+        float best_d = 1e9f;
+        for (size_t k = lo; k < hi; ++k) {
+            const float d = std::fabs(length(pos(c[k]) - a) - length(pos(c[k]) - b));
+            if (d < best_d) {
+                best_d = d;
+                best = c[k];
+            }
+        }
+        return best;
+    };
+
+    float min_y = 1e9f, max_y = -1e9f, cx = 0;
+    for (const auto& j : J) {
+        min_y = std::min(min_y, j.rest_pos.y);
+        max_y = std::max(max_y, j.rest_pos.y);
+        cx += j.rest_pos.x;
+    }
+    cx /= (float)n;
+    const float h = max_y - min_y;
+    if (h < 0.2f) return map;
+
+    // ---- feet: lowest joint on each side ----
+    int l_end = -1, r_end = -1;
+    for (int i = 0; i < n; ++i) {
+        const float dx = pos(i).x - cx;
+        if (dx > 0.02f * h && (l_end < 0 || pos(i).y < pos(l_end).y)) l_end = i;
+        if (dx < -0.02f * h && (r_end < 0 || pos(i).y < pos(r_end).y)) r_end = i;
+    }
+    if (l_end < 0 || r_end < 0) return map;
+    const int hips = lca(l_end, r_end);
+    if (hips < 0) return map;
+    std::vector<bool> leg(n, false);
+
+    auto map_leg = [&](int end, H upper, H lower, H foot, H toes) {
+        const auto c = path(hips, end);
+        for (int k : c) leg[k] = true;
+        if (c.size() < 3) return false;
+        // drop zero-length tail segments
+        size_t last = c.size() - 1;
+        // toes: the last segment points forward and stays low
+        int foot_idx = (int)last;
+        if (c.size() >= 4) {
+            const Vec3 d = pos(c[last]) - pos(c[last - 1]);
+            if (std::fabs(d.y) < 0.08f * h && std::sqrt(d.x * d.x + d.z * d.z) > 0.03f * h) {
+                map[(size_t)toes] = c[last];
+                foot_idx = (int)last - 1;
+            }
+        }
+        map[(size_t)foot] = c[foot_idx];
+        // upper leg: first joint that is clearly to the side of the hips
+        size_t up = 0;
+        for (size_t k = 0; k < (size_t)foot_idx; ++k) {
+            if (std::fabs(pos(c[k]).x - pos(hips).x) > 0.025f * h) {
+                up = k;
+                break;
+            }
+        }
+        map[(size_t)upper] = c[up];
+        if ((size_t)foot_idx <= up + 1) return false;
+        map[(size_t)lower] = middle(c, up + 1, (size_t)foot_idx, pos(c[up]), pos(c[foot_idx]));
+        return map[(size_t)lower] >= 0;
+    };
+    if (!map_leg(l_end, H::LeftUpperLeg, H::LeftLowerLeg, H::LeftFoot, H::LeftToes)) return map;
+    if (!map_leg(r_end, H::RightUpperLeg, H::RightLowerLeg, H::RightFoot, H::RightToes)) return map;
+    map[(size_t)H::Hips] = hips;
+
+    // ---- spine and head: highest joint outside the legs ----
+    int top = -1;
+    for (int i = 0; i < n; ++i) {
+        if (leg[i]) continue;
+        if (path(hips, i).empty()) continue;
+        if (top < 0 || pos(i).y > pos(top).y) top = i;
+    }
+    if (top < 0) return map;
+    const auto spine = path(hips, top);
+    const float hy = pos(hips).y, span = pos(top).y - hy;
+    if (span < 0.1f * h) return map;
+    struct Target {
+        H bone;
+        float f;
+    };
+    const Target targets[] = {{H::Spine, 0.15f}, {H::Chest, 0.36f}, {H::Neck, 0.66f}, {H::Head, 0.78f}};
+    size_t next = 0;
+    for (const auto& t : targets) {
+        int best = -1;
+        size_t best_k = 0;
+        float best_d = 1e9f;
+        for (size_t k = next; k < spine.size(); ++k) {
+            const float d = std::fabs(pos(spine[k]).y - (hy + t.f * span));
+            if (d < best_d) {
+                best_d = d;
+                best = spine[k];
+                best_k = k;
+            }
+        }
+        if (best < 0) break;
+        map[(size_t)t.bone] = best;
+        next = best_k + 1;
+    }
+    if (map[(size_t)H::Head] < 0) return map;
+
+    // ---- arms: the widest joints on each side, outside the legs ----
+    std::vector<bool> on_spine(n, false);
+    for (int k : spine) on_spine[k] = true;
+    int l_hand_end = -1, r_hand_end = -1;
+    for (int i = 0; i < n; ++i) {
+        if (leg[i] || on_spine[i]) continue;
+        if (path(hips, i).empty()) continue;
+        const float dx = pos(i).x - cx;
+        if (l_hand_end < 0 || dx > pos(l_hand_end).x - cx) l_hand_end = i;
+        if (r_hand_end < 0 || dx < pos(r_hand_end).x - cx) r_hand_end = i;
+    }
+    auto map_arm = [&](int end, H shoulder, H upper, H lower, H hand) {
+        if (end < 0) return false;
+        const int branch = lca(end, map[(size_t)H::Head]);
+        if (branch < 0) return false;
+        const auto c = path(branch, end);
+        if (c.size() < 3) return false;
+        // hand: the joint where the fingers branch off, else ~80% along the chain
+        int hand_k = -1;
+        for (size_t k = 1; k < c.size(); ++k) {
+            if (children[c[k]].size() >= 3) {
+                hand_k = (int)k;
+                break;
+            }
+        }
+        if (hand_k < 0) hand_k = std::max(2, (int)std::lround((c.size() - 1) * 0.8));
+        if (hand_k >= (int)c.size()) hand_k = (int)c.size() - 1;
+        // shoulder (clavicle): the first joint if it stays close to the body
+        size_t up = 0;
+        if (std::fabs(pos(c[0]).x - pos(branch).x) < 0.06f * h && hand_k >= 3) {
+            map[(size_t)shoulder] = c[0];
+            up = 1;
+        }
+        map[(size_t)upper] = c[up];
+        map[(size_t)hand] = c[hand_k];
+        if ((size_t)hand_k <= up + 1) return false;
+        map[(size_t)lower] = middle(c, up + 1, (size_t)hand_k, pos(c[up]), pos(c[hand_k]));
+        return map[(size_t)lower] >= 0;
+    };
+    map_arm(l_hand_end, H::LeftShoulder, H::LeftUpperArm, H::LeftLowerArm, H::LeftHand);
+    map_arm(r_hand_end, H::RightShoulder, H::RightUpperArm, H::RightLowerArm, H::RightHand);
+    return map;
+}
+
+HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints, std::string* method) {
     Mapper m{joints};
-    return m.run();
+    HumanMap by_name = m.run();
+    if (mapping_plausible(by_name, joints)) {
+        if (method) *method = "names";
+        return by_name;
+    }
+    HumanMap by_shape = geometric_map_skeleton(joints);
+    if (mapping_plausible(by_shape, joints)) {
+        if (method) *method = "shape";
+        return by_shape;
+    }
+    // the shape mapping assumes the body's left-right axis is X; try a skeleton facing along X too
+    {
+        std::vector<SkeletonJoint> turned = joints;
+        for (auto& j : turned) j.rest_pos = {j.rest_pos.z, j.rest_pos.y, -j.rest_pos.x};
+        HumanMap t = geometric_map_skeleton(turned);
+        if (mapping_plausible(t, joints)) {
+            if (method) *method = "shape";
+            return t;
+        }
+    }
+    if (method) *method = "names (incomplete)";
+    return by_name;
 }
 
 void apply_overrides(HumanMap& map, const std::vector<SkeletonJoint>& joints,

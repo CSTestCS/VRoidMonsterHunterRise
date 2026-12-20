@@ -30,7 +30,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.1.0";
+constexpr const char* kVersion = "1.1.1";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -231,6 +231,9 @@ struct State {
     int rt_reload{0};
     bool rt_ok{false};
     std::string rt_error;
+    std::string map_method;
+    std::string stage{"starting"};
+    std::string last_logged_stage;
     std::vector<std::string> rt_notes;
     bool hunter_present{false};
 
@@ -256,7 +259,7 @@ struct State {
 
     AvatarRenderer renderer; // render thread only
     uint64_t gpu_uploaded_id{0};
-    int renderer_type{-1};
+    std::atomic<int> renderer_type{-1};
 };
 
 State* g{nullptr};
@@ -339,7 +342,12 @@ void write_status() {
     s["avatar_author"] = g->avatar.model ? g->avatar.model->author : "";
     s["loading"] = g->is_loading;
     s["load_error"] = g->load_error;
+    s["stage"] = g->stage;
     s["hunter_found"] = g->hunter_present;
+    s["hunter_search"] = g->hunter.diagnosis();
+    s["bone_matching"] = g->map_method;
+    s["hidden_meshes"] = g->hider.hidden_count();
+    s["hide_method"] = g->hider.method();
     s["hunter_joints"] = g->hunter.skeleton().size();
     s["retarget_ok"] = g->rt_ok;
     s["retarget_error"] = g->rt_error;
@@ -492,6 +500,24 @@ void on_begin_rendering() {
         const bool gpu_ready = st.avatar.model && st.gpu_ready_id.load() == st.avatar.id;
         st.hunter_present = st.hunter.refresh();
 
+        // one line describing what the mod is doing / waiting for (menu + log)
+        auto set_stage = [&](const std::string& text) {
+            st.stage = text;
+            if (st.stage != st.last_logged_stage) {
+                st.last_logged_stage = st.stage;
+                re::log_info("Status: %s", st.stage.c_str());
+            }
+        };
+        if (!st.settings.enabled) {
+            set_stage("Avatar turned off (press " + st.settings.toggle_key + " or tick \"Show avatar\")");
+        } else if (st.is_loading) {
+            set_stage("Loading the avatar file...");
+        } else if (!st.avatar.model) {
+            set_stage(st.load_error.empty() ? "No avatar loaded" : "Avatar could not be loaded: " + st.load_error);
+        } else if (!st.hunter_present) {
+            set_stage("Waiting for the hunter: " + st.hunter.diagnosis());
+        }
+
         if (!st.settings.enabled || !st.avatar.model || !st.hunter_present) {
             restore_hunter();
             push_frame(FrameData{});
@@ -506,17 +532,19 @@ void on_begin_rendering() {
             st.rt_skeleton_id = st.hunter.skeleton_id();
             st.rt_settings_fingers = st.settings.fingers;
             const auto& sk = st.hunter.skeleton();
-            HumanMap map = auto_map_skeleton(sk);
+            HumanMap map = auto_map_skeleton(sk, &st.map_method);
             apply_overrides(map, sk, load_bone_overrides());
             write_skeleton_dump(sk, map);
             st.rt_notes.clear();
             st.rt_error.clear();
             st.rt_ok = st.retargeter.setup(*st.avatar.model, sk, map, st.rt_error, st.rt_notes);
+            st.rt_notes.insert(st.rt_notes.begin(), "Hunter bones matched by " + st.map_method + " (" + std::to_string(sk.size()) + " joints).");
             if (!st.rt_ok) re::log_error("%s", st.rt_error.c_str());
             write_status();
         }
 
         if (!st.rt_ok) {
+            set_stage("Bone matching failed: " + st.rt_error);
             restore_hunter();
             push_frame(FrameData{});
             return;
@@ -549,6 +577,7 @@ void on_begin_rendering() {
 
         const CameraSnapshot cam = read_camera();
         if (!cam.valid) {
+            set_stage("Game camera not found");
             restore_hunter();
             push_frame(FrameData{});
             return;
@@ -560,10 +589,34 @@ void on_begin_rendering() {
         if (gpu_ready && st.settings.hide_hunter) {
             st.hider.set_keep_patterns(st.settings.keep_visible);
             st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
-            st.hider.apply(st.hunter.game_object());
+            st.hider.apply(st.hunter.game_object(), pose.root_pos);
             st.hidden_applied = true;
         } else {
             restore_hunter();
+        }
+
+        if (!gpu_ready) {
+            std::string rs, ge;
+            {
+                std::lock_guard lk{st.mtx};
+                rs = st.renderer_status;
+                ge = st.gpu_error;
+            }
+            if (st.renderer_type >= 0 && st.renderer_type != REFRAMEWORK_RENDERER_D3D12) {
+                set_stage("The game runs in DirectX 11: switch to DirectX 12 in the game's graphics settings");
+            } else if (!ge.empty()) {
+                set_stage("The avatar could not be sent to the GPU: " + ge);
+            } else if (rs.empty()) {
+                set_stage("Waiting for REFramework's DirectX 12 renderer (no frame presented to the mod yet)");
+            } else {
+                set_stage("Preparing the avatar on the GPU (" + rs + ")");
+            }
+        } else if (st.settings.hide_hunter && st.hider.hidden_count() == 0) {
+            set_stage("Avatar is drawn, but none of the hunter's meshes were found to hide (see Hunter parts)");
+        } else {
+            set_stage("Active: avatar drawn" +
+                      (st.settings.hide_hunter ? ", " + std::to_string(st.hider.hidden_count()) + " hunter parts hidden with " + st.hider.method()
+                                               : std::string{}));
         }
 
         FrameData fd;

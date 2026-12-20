@@ -20,8 +20,17 @@ struct SkeletonJoint {
 
 using HumanMap = std::array<int, kHumanBoneCount>; // joint index or -1
 
-// Guesses the humanoid mapping from joint names and hierarchy.
-HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints);
+// Guesses the humanoid mapping from joint names and hierarchy. If that does not give a plausible body (missing
+// or misplaced bones), falls back to a mapping from the rest pose shape alone. `method` (optional) receives
+// "names" or "shape".
+HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints, std::string* method = nullptr);
+
+// Name-independent mapping from the rest pose geometry (feet = lowest joints, arms = widest chains ...).
+// Fingers are not mapped.
+HumanMap geometric_map_skeleton(const std::vector<SkeletonJoint>& joints);
+
+// True if the mapping has every required bone and they are arranged like a standing body.
+bool mapping_plausible(const HumanMap& map, const std::vector<SkeletonJoint>& joints, std::string* why = nullptr);
 
 // Applies "humanBoneName" -> "jointName" overrides (e.g. from bone_map.json). Unknown names are ignored.
 void apply_overrides(HumanMap& map, const std::vector<SkeletonJoint>& joints,

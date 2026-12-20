@@ -48,7 +48,10 @@ Insert       opens the REFramework menu -> "Script Generated UI" -> "VRoid Avata
 
 TROUBLESHOOTING
 ---------------
-The REFramework menu "VRoid Avatar" section shows a status report. Also useful:
+The first line of the REFramework menu "VRoid Avatar" section says what the mod is doing or
+waiting for ("OK: Active ..." when everything works). If the hunter is not replaced, that line
+tells you which step is stuck. Please include it (or status.json) when reporting a problem.
+Also useful:
   reframework\data\VRoidAvatar\status.json          what the mod is doing
   reframework\data\VRoidAvatar\hunter_skeleton.txt  the hunter's bones and how they were matched
   re2_framework_log.txt (game folder)               REFramework's log; lines start with [VRoidAvatar]

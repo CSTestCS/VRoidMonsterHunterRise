@@ -21,26 +21,33 @@ struct JointMethods {
         transform_get_next{}, transform_get_game_object{};
     bool ok{false};
 
+    static JointMethods load() {
+        JointMethods r;
+        r.get_name = re::find_method("via.Joint", "get_Name");
+        r.get_parent = re::find_method("via.Joint", "get_Parent");
+        r.get_position = re::find_method("via.Joint", "get_Position");
+        r.get_rotation = re::find_method("via.Joint", "get_Rotation");
+        r.get_base_local_position = re::find_method("via.Joint", "get_BaseLocalPosition");
+        r.get_base_local_rotation = re::find_method("via.Joint", "get_BaseLocalRotation");
+        r.transform_get_joints = re::find_method("via.Transform", "get_Joints");
+        r.transform_get_position = re::find_method("via.Transform", "get_Position");
+        r.transform_get_rotation = re::find_method("via.Transform", "get_Rotation");
+        r.transform_get_child = re::find_method("via.Transform", "get_Child");
+        r.transform_get_next = re::find_method("via.Transform", "get_Next");
+        r.transform_get_game_object = re::find_method("via.Transform", "get_GameObject");
+        r.ok = r.get_name && r.get_parent && r.get_position && r.get_rotation && r.transform_get_joints && r.transform_get_position &&
+               r.transform_get_rotation;
+        return r;
+    }
+
+    // Retries (about every 2 seconds) until the type database answers, instead of caching a failure forever.
     static const JointMethods& get() {
-        static JointMethods m = [] {
-            JointMethods r;
-            r.get_name = re::find_method("via.Joint", "get_Name");
-            r.get_parent = re::find_method("via.Joint", "get_Parent");
-            r.get_position = re::find_method("via.Joint", "get_Position");
-            r.get_rotation = re::find_method("via.Joint", "get_Rotation");
-            r.get_base_local_position = re::find_method("via.Joint", "get_BaseLocalPosition");
-            r.get_base_local_rotation = re::find_method("via.Joint", "get_BaseLocalRotation");
-            r.transform_get_joints = re::find_method("via.Transform", "get_Joints");
-            r.transform_get_position = re::find_method("via.Transform", "get_Position");
-            r.transform_get_rotation = re::find_method("via.Transform", "get_Rotation");
-            r.transform_get_child = re::find_method("via.Transform", "get_Child");
-            r.transform_get_next = re::find_method("via.Transform", "get_Next");
-            r.transform_get_game_object = re::find_method("via.Transform", "get_GameObject");
-            r.ok = r.get_name && r.get_parent && r.get_position && r.get_rotation && r.transform_get_joints && r.transform_get_position &&
-                   r.transform_get_rotation;
-            if (!r.ok) re::log_error("via.Joint / via.Transform methods not found");
-            return r;
-        }();
+        static JointMethods m;
+        static int tries = 0;
+        if (!m.ok && tries++ % 120 == 0) {
+            m = load();
+            if (!m.ok && tries == 1) re::log_error("via.Joint / via.Transform methods not found (will retry)");
+        }
         return m;
     }
 };
@@ -72,34 +79,108 @@ std::string lower(std::string s) {
 
 bool Hunter::refresh() {
     const auto& jm = JointMethods::get();
-    if (!jm.ok) return false;
+    if (!jm.ok) {
+        m_diag = "REFramework could not find via.Joint / via.Transform methods (REFramework too old or not for this game?)";
+        return false;
+    }
 
     void* pm = re::managed_singleton("snow.player.PlayerManager");
-    if (pm == nullptr) return false;
+    if (pm == nullptr) {
+        m_diag = "snow.player.PlayerManager not available yet (title screen / loading)";
+        return false;
+    }
     void* player = re::call(pm, "findMasterPlayer").ptr();
     if (!re::is_managed(player)) {
         m_player = nullptr;
+        m_diag = "no local player yet (load into the village or a quest)";
         return false;
     }
     void* go = re::call(player, "get_GameObject").ptr();
-    if (!re::is_managed(go)) return false;
+    if (!re::is_managed(go)) {
+        m_diag = "player has no GameObject";
+        return false;
+    }
     void* tr = re::call(go, "get_Transform").ptr();
-    if (!re::is_managed(tr)) return false;
+    if (!re::is_managed(tr)) {
+        m_diag = "player has no Transform";
+        return false;
+    }
 
-    void* joints = re::invoke(jm.transform_get_joints, tr).ptr();
-    if (re::array_count(joints) < 10) return false;
+    // The body joints may live on the player's own transform or on a child object: use the one with most joints.
+    const bool player_changed = player != m_player || tr != m_transform;
+    if (player_changed) {
+        m_skel_transform = nullptr;
+        m_search_cooldown = 0;
+    }
+    if (m_skel_transform == nullptr || !re::is_managed(m_skel_transform)) {
+        m_skel_transform = nullptr;
+        if (m_search_cooldown-- > 0) return false;
+        m_search_cooldown = 60;
+        int count = 0;
+        std::string where;
+        void* st = find_skeleton_transform(tr, count, where);
+        const std::string player_name = re::read_string(re::call(go, "get_Name").ptr());
+        if (st == nullptr || count < 20) {
+            m_diag = "player '" + player_name + "' found, but no skeleton with enough joints (best: " + std::to_string(count) + " joints" +
+                     (where.empty() ? std::string{} : " on '" + where + "'") + ")";
+            re::log_warn("%s", m_diag.c_str());
+            m_player = player;
+            m_transform = tr;
+            return false;
+        }
+        m_skel_transform = st;
+        m_diag = "player '" + player_name + "', skeleton on '" + where + "' (" + std::to_string(count) + " joints)";
+        re::log_info("%s", m_diag.c_str());
+    }
 
-    if (tr != m_transform || joints != m_joints_array || player != m_player || (int)m_joints.size() != re::array_count(joints)) {
+    void* joints = re::invoke(jm.transform_get_joints, m_skel_transform).ptr();
+    if (re::array_count(joints) < 20) {
+        m_skel_transform = nullptr; // search again
+        return false;
+    }
+
+    if (player_changed || joints != m_joints_array || (int)m_joints.size() != re::array_count(joints)) {
         m_player = player;
         m_game_object = go;
         m_transform = tr;
         m_joints_array = joints;
-        if (!rebuild_skeleton(tr)) {
+        if (!rebuild_skeleton(m_skel_transform)) {
             m_transform = nullptr;
+            m_skel_transform = nullptr;
             return false;
         }
     }
     return true;
+}
+
+void* Hunter::find_skeleton_transform(void* root, int& best_count, std::string& where) {
+    const auto& jm = JointMethods::get();
+    void* best = nullptr;
+    best_count = 0;
+    int visited = 0;
+    // breadth-first so that the player's own transform (and shallow children) win ties
+    std::vector<std::pair<void*, int>> queue{{root, 0}};
+    for (size_t qi = 0; qi < queue.size() && visited < 800; ++qi) {
+        auto [tr, depth] = queue[qi];
+        if (!re::is_managed(tr)) continue;
+        ++visited;
+        const int n = re::array_count(re::invoke(jm.transform_get_joints, tr).ptr());
+        if (n > best_count) {
+            best_count = n;
+            best = tr;
+        }
+        if (depth >= 8 || !jm.transform_get_child || !jm.transform_get_next) continue;
+        for (void* c = re::invoke(jm.transform_get_child, tr).ptr(); c != nullptr && re::is_managed(c) && visited + (int)queue.size() < 4000;
+             c = re::invoke(jm.transform_get_next, c).ptr()) {
+            queue.emplace_back(c, depth + 1);
+        }
+    }
+    if (best) {
+        void* go = re::invoke(jm.transform_get_game_object, best).ptr();
+        where = re::read_string(re::call(go, "get_Name").ptr());
+        if (best == root) where += " (player object)";
+    }
+    return best;
 }
 
 bool Hunter::rebuild_skeleton(void* tr) {
@@ -194,33 +275,36 @@ bool Hunter::read_pose(SourcePose& out) {
 // MeshHider
 // ------------------------------------------------------------------------------------------------
 
-void MeshHider::scan(void* game_object) {
+void MeshHider::scan(void* game_object, const Vec3& player_pos) {
     const auto& jm = JointMethods::get();
     static void* mesh_type = re::system_type("via.render.Mesh");
     if (mesh_type == nullptr) mesh_type = re::system_type("via.render.Mesh");
 
     std::vector<Entry> found;
     m_scan_names.clear();
+    auto add_go = [&](void* go) {
+        if (!re::is_managed(go) || mesh_type == nullptr) return;
+        void* mesh = re::call(go, "getComponent(System.Type)", mesh_type).ptr();
+        if (!re::is_managed(mesh)) return;
+        for (const auto& f : found)
+            if (f.mesh == mesh) return;
+        const std::string name = re::read_string(re::call(go, "get_Name").ptr());
+        const std::string lname = lower(name);
+        bool keep = false;
+        for (const auto& k : m_keep) {
+            if (!k.empty() && lname.find(k) != std::string::npos) keep = true;
+        }
+        found.push_back({mesh, !keep});
+        m_scan_names.emplace_back(name, !keep);
+    };
 
+    // 1) the player's own hierarchy
     void* root_tr = re::call(game_object, "get_Transform").ptr();
     int visited = 0;
     std::function<void(void*, int)> visit = [&](void* tr, int depth) {
         while (tr != nullptr && re::is_managed(tr) && visited < 1024) {
             ++visited;
-            void* go = re::invoke(jm.transform_get_game_object, tr).ptr();
-            if (re::is_managed(go) && mesh_type != nullptr) {
-                void* mesh = re::call(go, "getComponent(System.Type)", mesh_type).ptr();
-                if (re::is_managed(mesh)) {
-                    const std::string name = re::read_string(re::call(go, "get_Name").ptr());
-                    const std::string lname = lower(name);
-                    bool keep = false;
-                    for (const auto& k : m_keep) {
-                        if (!k.empty() && lname.find(k) != std::string::npos) keep = true;
-                    }
-                    found.push_back({mesh, !keep});
-                    m_scan_names.emplace_back(name, !keep);
-                }
-            }
+            add_go(re::invoke(jm.transform_get_game_object, tr).ptr());
             if (depth < 12) {
                 visit(re::invoke(jm.transform_get_child, tr).ptr(), depth + 1);
             }
@@ -229,6 +313,11 @@ void MeshHider::scan(void* game_object) {
         }
     };
     visit(root_tr, 0);
+
+    // 2) body-part objects elsewhere in the scene that sit exactly on the player with their own full skeleton
+    std::vector<void*> extra;
+    scan_scene(player_pos, extra);
+    for (void* go : extra) add_go(go);
 
     // un-hide meshes that are no longer meant to be hidden
     for (auto& old : m_entries) {
@@ -241,27 +330,74 @@ void MeshHider::scan(void* game_object) {
     m_entries = std::move(found);
 }
 
+void MeshHider::scan_scene(const Vec3& player_pos, std::vector<void*>& out) {
+    const auto& jm = JointMethods::get();
+    static REFrameworkMethodHandle get_current_scene = nullptr;
+    if (get_current_scene == nullptr) get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
+    void* sm = re::native_singleton("via.SceneManager");
+    void* mesh_type = re::system_type("via.render.Mesh");
+    if (sm == nullptr || get_current_scene == nullptr || mesh_type == nullptr) return;
+    void* scene = re::invoke(get_current_scene, sm).ptr();
+    if (!re::is_managed(scene)) return;
+    void* meshes = re::call(scene, "findComponents(System.Type)", mesh_type).ptr();
+    const int n = std::min(re::array_count(meshes), 20000);
+    for (int i = 0; i < n; ++i) {
+        void* mesh = re::array_element(meshes, i);
+        if (!re::is_managed(mesh)) continue;
+        void* go = re::call(mesh, "get_GameObject").ptr();
+        if (!re::is_managed(go)) continue;
+        void* tr = re::call(go, "get_Transform").ptr();
+        if (!re::is_managed(tr)) continue;
+        const auto pr = re::invoke(jm.transform_get_position, tr);
+        if (!pr.ok) continue;
+        const Vec3 p = as_vec3(pr);
+        if (length(p - player_pos) > 0.05f) continue; // body parts share the player's origin
+        if (re::array_count(re::invoke(jm.transform_get_joints, tr).ptr()) < 20) continue;
+        out.push_back(go);
+    }
+}
+
+int MeshHider::hidden_count() const {
+    int n = 0;
+    for (const auto& e : m_entries) n += e.hide ? 1 : 0;
+    return n;
+}
+
 void MeshHider::set_visible(void* mesh, bool visible) {
     void* arg = (void*)(uintptr_t)(visible ? 1 : 0);
-    static int mode = -1; // 0 = DrawDefault, 1 = Enabled
-    if (mode < 0) {
+    if (m_mode < 0) {
         auto t = re::type_of(mesh);
-        mode = re::find_method(t, "set_DrawDefault") != nullptr ? 0 : 1;
-        re::log_info("Hiding hunter meshes with %s", mode == 0 ? "set_DrawDefault" : "set_Enabled");
+        m_mode = re::find_method(t, "set_DrawDefault") != nullptr ? 0 : 1;
     }
-    re::call(mesh, mode == 0 ? "set_DrawDefault" : "set_Enabled", arg);
+    if (m_mode == 0) {
+        re::call(mesh, "set_DrawDefault", arg);
+        // verify once that it took effect; otherwise switch to disabling the component
+        if (!visible && m_method_name.empty()) {
+            const auto r = re::call(mesh, "get_DrawDefault");
+            if (r.ok && r.boolean()) {
+                m_mode = 1;
+                re::call(mesh, "set_DrawDefault", (void*)(uintptr_t)1);
+            } else {
+                m_method_name = "set_DrawDefault";
+            }
+        }
+    }
+    if (m_mode == 1) {
+        re::call(mesh, "set_Enabled", arg);
+        if (!visible) m_method_name = "set_Enabled";
+    }
     if (m_hide_shadows || visible) {
         re::call(mesh, "set_DrawShadowCast", arg);
     }
 }
 
-void MeshHider::apply(void* go) {
+void MeshHider::apply(void* go, const Vec3& player_pos) {
     if (go == nullptr) return;
-    if (go != m_scanned_for || ++m_frames_since_scan > 45) {
+    if (go != m_scanned_for || ++m_frames_since_scan > 90) {
         if (go != m_scanned_for) restore();
         m_scanned_for = go;
         m_frames_since_scan = 0;
-        scan(go);
+        scan(go, player_pos);
     }
     for (auto& e : m_entries) {
         if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, false);
@@ -282,11 +418,16 @@ void MeshHider::restore() {
 
 CameraSnapshot read_camera() {
     CameraSnapshot c;
-    static auto get_main_view = re::find_method("via.SceneManager", "get_MainView");
-    static auto get_primary_camera = re::find_method("via.SceneView", "get_PrimaryCamera");
-    static auto get_proj = re::find_method("via.Camera", "get_ProjectionMatrix");
-    static auto get_view = re::find_method("via.Camera", "get_ViewMatrix");
+    static REFrameworkMethodHandle get_main_view = nullptr;
+    if (get_main_view == nullptr) get_main_view = re::find_method("via.SceneManager", "get_MainView");
+    static REFrameworkMethodHandle get_primary_camera = nullptr;
+    if (get_primary_camera == nullptr) get_primary_camera = re::find_method("via.SceneView", "get_PrimaryCamera");
+    static REFrameworkMethodHandle get_proj = nullptr;
+    if (get_proj == nullptr) get_proj = re::find_method("via.Camera", "get_ProjectionMatrix");
+    static REFrameworkMethodHandle get_view = nullptr;
+    if (get_view == nullptr) get_view = re::find_method("via.Camera", "get_ViewMatrix");
     void* sm = re::native_singleton("via.SceneManager");
+    if (sm == nullptr) sm = re::type_instance("via.SceneManager");
     if (sm == nullptr || !get_main_view || !get_primary_camera || !get_proj || !get_view) return c;
     void* mv = re::invoke(get_main_view, sm).ptr();
     if (mv == nullptr) return c;
@@ -567,7 +708,8 @@ void GameSun::update() {
     m_cooldown = 60;
 
     SunSnapshot best;
-    static auto get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
+    static REFrameworkMethodHandle get_current_scene = nullptr;
+    if (get_current_scene == nullptr) get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
     void* sm = re::native_singleton("via.SceneManager");
     void* type = re::system_type("via.render.DirectionalLight");
     if (sm == nullptr || get_current_scene == nullptr || type == nullptr) {
