@@ -116,6 +116,7 @@ bool Retargeter::setup(const VrmModel& avatar, const std::vector<SkeletonJoint>&
     }
 
     const Quat align = yaw_between(a_fwd, h_fwd);
+    m_align = align;
     for (size_t i = 0; i < n; ++i) {
         a_rot[i] = normalize(align * a_rot[i]);
         a_pos[i] = align.rotate(a_pos[i]);
@@ -224,7 +225,40 @@ bool Retargeter::setup(const VrmModel& avatar, const std::vector<SkeletonJoint>&
     m_live_factor_smoothed = -1.0f;
 
     m_node_world.assign(n, Mat4{});
+    setup_springs();
+    if (!m_sj.empty()) notes.push_back("Physics: " + std::to_string(m_sj.size()) + " spring bones, " + std::to_string(avatar.colliders.size()) + " colliders.");
     return true;
+}
+
+void Retargeter::setup_springs() {
+    const VrmModel& avatar = *m_avatar;
+    const size_t n = avatar.nodes.size();
+    m_sj.clear();
+    m_sj_of_node.assign(n, -1);
+    for (size_t si = 0; si < avatar.springs.size(); ++si) {
+        for (const auto& j : avatar.springs[si].joints) {
+            if (j.node < 0 || (size_t)j.node >= n || m_sj_of_node[j.node] >= 0) continue;
+            if (m_human_of_node[j.node] >= 0 || j.node == m_hips_node || m_above_hips[j.node]) continue; // never fight the animation
+            SpringJointRt r;
+            r.node = j.node;
+            r.spring = (int)si;
+            Vec3 tail = j.virtual_tail;
+            if (j.tail_node >= 0 && (size_t)j.tail_node < n) {
+                tail = m_rest_rot[j.node].inverse().rotate(m_rest_pos[j.tail_node] - m_rest_pos[j.node]);
+            }
+            r.length = length(tail);
+            if (r.length < 1e-5f) continue;
+            r.tail_dir = tail * (1.0f / r.length);
+            r.stiffness = j.stiffness;
+            r.gravity_power = j.gravity_power;
+            r.gravity_dir = j.gravity_dir;
+            r.drag = std::clamp(j.drag, 0.0f, 1.0f);
+            r.hit_radius = std::max(j.hit_radius, 0.0f);
+            m_sj_of_node[j.node] = (int)m_sj.size();
+            m_sj.push_back(r);
+        }
+    }
+    reset_springs();
 }
 
 void Retargeter::update(const SourcePose& pose, const RetargetSettings& settings, std::vector<Mat4>& out_palette) {
@@ -275,22 +309,113 @@ void Retargeter::update(const SourcePose& pose, const RetargetSettings& settings
         hips_pos = pose.root_pos + normalize(pose.root_rot).rotate(rel);
     }
 
-    for (int i : m_order) {
-        const int p = avatar.nodes[i].parent;
-        const int hb = m_human_of_node[i];
-        const bool driven = hb >= 0 && have[hb];
-
-        if (i == m_hips_node) {
-            w_rot[i] = driven ? normalize(delta[hb] * m_rest_rot[i]) : normalize(pose.root_rot * m_rest_rot[i]);
-            w_pos[i] = hips_pos;
-        } else if (m_above_hips[i] || p < 0) {
-            w_rot[i] = normalize(pose.root_rot * m_rest_rot[i]);
-            w_pos[i] = pose.root_pos + pose.root_rot.rotate(m_rest_pos[i] * s);
-        } else {
-            w_rot[i] = driven ? normalize(delta[hb] * m_rest_rot[i]) : normalize(w_rot[p] * m_local_rot[i]);
-            w_pos[i] = w_pos[p] + w_rot[p].rotate(m_local_pos[i] * s);
+    // Spring bone step for joint k: returns the joint's world rotation.
+    const bool physics = settings.physics && !m_sj.empty();
+    const float dt = std::clamp(settings.dt, 1.0f / 500.0f, 1.0f / 15.0f);
+    std::vector<Mat4> collider_world; // pass-1 node transforms for colliders
+    Vec3 hips_delta{};
+    if (physics) {
+        if (settings.physics_reset) reset_springs();
+        if (m_have_prev_hips) {
+            hips_delta = hips_pos - m_prev_hips;
+            if (length(hips_delta) > 3.0f || settings.dt > 0.5f) { // teleport, loading screen or long pause
+                reset_springs();
+                hips_delta = {};
+            }
         }
-        m_node_world[i] = Mat4::trs(w_pos[i], w_rot[i], {s, s, s});
+        m_prev_hips = hips_pos;
+        m_have_prev_hips = true;
+    }
+    const float vel_scale = std::clamp(dt / std::max(m_prev_dt, 1e-4f), 0.5f, 2.0f);
+    const Quat model_to_world = normalize(normalize(pose.root_rot) * m_align);
+
+    // One spring bone step (UniVRM's verlet scheme, made frame-rate independent). Simulated in world space; the
+    // VRM "center" node is not used: the physics_inertia setting decides how much world travel is felt instead.
+    auto simulate = [&](SpringJointRt& j, const Vec3& head, const Quat& rest_rot_w) -> Quat {
+        const VrmSpring& spring = avatar.springs[j.spring];
+        const Vec3 rest_dir = rest_rot_w.rotate(j.tail_dir);
+        const float len = j.length * s;
+
+        if (!j.init) {
+            j.cur = j.prev = head + rest_dir * len;
+            j.init = true;
+        } else {
+            // only part of the avatar's own travel through the world is felt as inertia
+            const Vec3 carry = hips_delta * (1.0f - std::clamp(settings.physics_inertia, 0.0f, 1.0f));
+            j.cur = j.cur + carry;
+            j.prev = j.prev + carry;
+        }
+
+        const float keep = std::pow(1.0f - j.drag, dt * 60.0f);
+        const Vec3 gravity = model_to_world.rotate(j.gravity_dir);
+        Vec3 next = j.cur + (j.cur - j.prev) * (keep * vel_scale) + rest_dir * (j.stiffness * settings.physics_stiffness * dt * s) +
+                    gravity * (j.gravity_power * settings.physics_gravity * dt * s);
+        auto constrain = [&](const Vec3& t) {
+            const Vec3 d = t - head;
+            const float l = length(d);
+            return l > 1e-6f ? head + d * (len / l) : head + rest_dir * len;
+        };
+        next = constrain(next);
+
+        // collisions with the avatar's own colliders (spheres and capsules)
+        for (int ci : spring.colliders) {
+            const VrmCollider& c = avatar.colliders[ci];
+            if (c.node < 0) continue;
+            const Mat4& cw = collider_world[c.node];
+            const Vec3 a = cw.transform_point(c.offset);
+            Vec3 center = a;
+            if (c.capsule) {
+                const Vec3 ab = cw.transform_point(c.tail) - a;
+                const float l2 = dot(ab, ab);
+                const float t = l2 > 1e-10f ? std::clamp(dot(next - a, ab) / l2, 0.0f, 1.0f) : 0.0f;
+                center = a + ab * t;
+            }
+            const float r = (c.radius + j.hit_radius) * s;
+            const Vec3 d = next - center;
+            const float dl = length(d);
+            if (dl < r) {
+                next = constrain(dl > 1e-6f ? center + d * (r / dl) : center + rest_dir * r);
+            }
+        }
+
+        if (!std::isfinite(next.x) || !std::isfinite(next.y) || !std::isfinite(next.z)) {
+            j.init = false;
+            return rest_rot_w;
+        }
+        j.prev = j.cur;
+        j.cur = next;
+        return normalize(from_to(rest_dir, normalize(next - head)) * rest_rot_w);
+    };
+
+    auto forward_kinematics = [&](bool springs) {
+        for (int i : m_order) {
+            const int p = avatar.nodes[i].parent;
+            const int hb = m_human_of_node[i];
+            const bool driven = hb >= 0 && have[hb];
+
+            if (i == m_hips_node) {
+                w_rot[i] = driven ? normalize(delta[hb] * m_rest_rot[i]) : normalize(pose.root_rot * m_rest_rot[i]);
+                w_pos[i] = hips_pos;
+            } else if (m_above_hips[i] || p < 0) {
+                w_rot[i] = normalize(pose.root_rot * m_rest_rot[i]);
+                w_pos[i] = pose.root_pos + pose.root_rot.rotate(m_rest_pos[i] * s);
+            } else {
+                w_pos[i] = w_pos[p] + w_rot[p].rotate(m_local_pos[i] * s);
+                const Quat rest = driven ? normalize(delta[hb] * m_rest_rot[i]) : normalize(w_rot[p] * m_local_rot[i]);
+                const int sj = springs ? m_sj_of_node[i] : -1;
+                w_rot[i] = sj >= 0 ? simulate(m_sj[sj], w_pos[i], rest) : rest;
+            }
+            m_node_world[i] = Mat4::trs(w_pos[i], w_rot[i], {s, s, s});
+        }
+    };
+
+    forward_kinematics(false);
+    if (physics) {
+        collider_world = m_node_world;
+        forward_kinematics(true);
+        m_prev_dt = dt;
+    } else {
+        reset_springs();
     }
 
     out_palette.resize(avatar.palette.size());

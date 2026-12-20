@@ -279,6 +279,95 @@ int main(int argc, char** argv) {
         CHECK(r2.sides_swapped(), "mirrored names not detected");
     }
 
+    // ---- spring bone physics ----
+    if (!m.springs.empty()) {
+        std::printf("  springs: %zu chains, %zu simulated joints, %zu colliders\n", m.springs.size(), rt.spring_joint_count(), m.colliders.size());
+        CHECK(rt.spring_joint_count() > 0, "no spring joints set up");
+
+        // tails = child nodes of simulated joints
+        std::vector<std::pair<int, int>> bones; // (spring index, tail node)
+        for (size_t si = 0; si < m.springs.size(); ++si)
+            for (const auto& j : m.springs[si].joints)
+                if (j.tail_node >= 0) bones.emplace_back((int)si, j.tail_node);
+        auto tails = [&](Retargeter& r) {
+            std::vector<Vec3> t;
+            for (auto& [si, node] : bones) t.push_back(r.node_world()[node].get_translation());
+            return t;
+        };
+
+        RetargetSettings ps = settings;
+        ps.physics = true;
+        ps.dt = 1.0f / 60.0f;
+        Retargeter r = rt;
+        auto rest = fk.rest_pose(root_pos, root_rot);
+        std::vector<Mat4> pp;
+        for (int i = 0; i < 600; ++i) r.update(rest, ps, pp);
+        bool finite = true;
+        for (const auto& mm : pp)
+            for (float v : mm.m) finite = finite && std::isfinite(v);
+        CHECK(finite, "physics produced NaN/inf");
+
+        // settled: no jitter
+        const auto t0 = tails(r);
+        r.update(rest, ps, pp);
+        const auto t1 = tails(r);
+        float jitter = 0;
+        for (size_t i = 0; i < t0.size(); ++i) jitter = std::max(jitter, length(t1[i] - t0[i]));
+        std::printf("  settled spring jitter %.2f mm\n", jitter * 1000);
+        CHECK(jitter < 0.002f, "springs do not settle");
+
+        // colliders keep tails out (5 mm tolerance)
+        int inside = 0, tested = 0;
+        const float sc = r.last_scale();
+        for (size_t bi = 0; bi < bones.size(); ++bi) {
+            const auto& spring = m.springs[bones[bi].first];
+            for (int ci : spring.colliders) {
+                const auto& c = m.colliders[ci];
+                if (c.node < 0 || c.capsule) continue;
+                const Vec3 cp = r.node_world()[c.node].transform_point(c.offset);
+                float hit = 0;
+                for (const auto& j : spring.joints) if (j.tail_node == m.nodes[bones[bi].second].parent || j.node == m.nodes[bones[bi].second].parent) hit = j.hit_radius;
+                ++tested;
+                if (length(t1[bi] - cp) < (c.radius + hit) * sc - 0.005f) ++inside;
+            }
+        }
+        std::printf("  spring tails inside colliders: %d of %d tests\n", inside, tested);
+        CHECK(inside == 0, "spring bones penetrate colliders");
+
+        // inertia: running sideways makes the tips trail behind, scaled by physics_inertia
+        auto trail = [&](float inertia) {
+            Retargeter rr = r;
+            RetargetSettings s2 = ps;
+            s2.physics_inertia = inertia;
+            const Vec3 side = root_rot.rotate({1, 0, 0});
+            for (int i = 1; i <= 20; ++i) rr.update(fk.rest_pose(root_pos + side * (0.06f * i), root_rot), s2, pp);
+            const Vec3 moved = side * (0.06f * 20);
+            const auto tm = tails(rr);
+            float sum = 0;
+            for (size_t i = 0; i < tm.size(); ++i) sum += dot(tm[i] - moved - t1[i], side);
+            return sum / (float)tm.size();
+        };
+        const float lag_full = trail(1.0f), lag_none = trail(0.0f);
+        std::printf("  tip offset while running at 3.6 m/s: inertia 1 -> %.1f mm, inertia 0 -> %.1f mm\n", lag_full * 1000, lag_none * 1000);
+        CHECK(lag_full < -0.003f, "springs do not trail behind movement");
+        CHECK(std::fabs(lag_none) < std::fabs(lag_full) * 0.25f, "physics_inertia 0 still swings springs");
+
+        // physics off: exact rest pose
+        RetargetSettings off = ps;
+        off.physics = false;
+        Retargeter ro = r;
+        ro.update(rest, off, pp);
+        Retargeter rn = rt;
+        RetargetSettings off2 = off;
+        std::vector<Mat4> pn;
+        rn.update(rest, off2, pn);
+        float diff = 0;
+        for (size_t i = 0; i < pp.size(); ++i)
+            for (int k = 0; k < 16; ++k) diff = std::max(diff, std::fabs(pp[i].m[k] - pn[i].m[k]));
+        CHECK(diff < 1e-4f, "physics off does not restore the rest pose");
+        if (!out_prefix.empty()) render_ppm(m, pp, out_prefix + "_physics_off.ppm", root_rot, root_pos);
+    }
+
     std::printf(g_fail ? "== %d FAILURES\n" : "== all checks passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

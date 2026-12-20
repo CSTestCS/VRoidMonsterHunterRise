@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -61,7 +62,7 @@ static D3D12_RESOURCE_BARRIER tr(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D
 
 static ID3D12Resource* g_target = nullptr; // offscreen stand-in for the game's back buffer
 
-static void clear_backbuffer(Gfx& g, ID3D12DescriptorHeap* rtv_heap) {
+static void clear_backbuffer(Gfx& g, ID3D12DescriptorHeap* rtv_heap, const float* color = nullptr) {
     ID3D12Resource* bb = g_target;
     bb->AddRef();
     auto h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
@@ -69,8 +70,8 @@ static void clear_backbuffer(Gfx& g, ID3D12DescriptorHeap* rtv_heap) {
     g.begin();
     auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.cmd->ResourceBarrier(1, &b0);
-    const float c[4] = {0.35f, 0.45f, 0.55f, 1.0f};
-    g.cmd->ClearRenderTargetView(h, c, 0, nullptr);
+    const float def[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+    g.cmd->ClearRenderTargetView(h, color ? color : def, 0, nullptr);
     auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     g.cmd->ResourceBarrier(1, &b1);
     g.submit();
@@ -119,6 +120,58 @@ static bool save_backbuffer(Gfx& g, const std::string& path) {
     bb->Release();
     for (size_t i = 0; i < px.size(); i += 4) px[i + 3] = 255;
     return stbi_write_png(path.c_str(), W, H, 4, px.data(), W * 4) != 0;
+}
+
+// Mean luma (0..255) of pixels that differ from the clear color = the avatar.
+static double mean_changed_luma(Gfx& g, const float* clear) {
+    ID3D12Resource* bb = g_target;
+    const auto desc = bb->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = total;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = nullptr;
+    g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&rb);
+    g.begin();
+    auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.cmd->ResourceBarrier(1, &b0);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = rb;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = bb;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    g.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    auto b1 = tr(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    g.cmd->ResourceBarrier(1, &b1);
+    g.submit();
+    uint8_t* p = nullptr;
+    rb->Map(0, nullptr, (void**)&p);
+    int cr = (int)std::lround(clear[0] * 255), cg = (int)std::lround(clear[1] * 255), cb = (int)std::lround(clear[2] * 255);
+    double sum = 0;
+    long count = 0;
+    for (UINT y = 0; y < H; ++y) {
+        const uint8_t* row = p + fp.Offset + (size_t)y * fp.Footprint.RowPitch;
+        for (UINT x = 0; x < W; ++x) {
+            const uint8_t* q = row + x * 4;
+            if (std::abs(q[0] - cr) + std::abs(q[1] - cg) + std::abs(q[2] - cb) <= 3) continue;
+            sum += 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
+            ++count;
+        }
+    }
+    rb->Unmap(0, nullptr);
+    rb->Release();
+    return count ? sum / (double)count : 0.0;
 }
 
 // Right-handed view looking down -Z, reverse-Z infinite projection (like RE Engine).
@@ -306,6 +359,7 @@ int main(int argc, char** argv) {
     f.reverse_z = true;
     f.palette = pal;
     f.light_dir = normalize(Vec3{-0.3f, 0.8f, 0.55f});
+    f.game_light = false;
 
     int fails = 0;
     // 1) without occlusion
@@ -328,6 +382,30 @@ int main(int argc, char** argv) {
     if (!save_backbuffer(g, out + "_occluded.png")) ++fails;
     std::printf("saved %s_occluded.png\n", out.c_str());
     std::fflush(stdout);
+
+    // 3) game lighting: the same avatar over a bright daytime frame and a dark night frame
+    f.occlusion = false;
+    f.scene_depth = nullptr;
+    f.game_light = true;
+    double luma[2]{};
+    const float day[4] = {0.62f, 0.66f, 0.55f, 1.0f};  // sRGB-encoded values as the game would present them
+    const float night[4] = {0.07f, 0.08f, 0.13f, 1.0f};
+    const float* bgs[2] = {day, night};
+    const char* names[2] = {"_day.png", "_night.png"};
+    for (int k = 0; k < 2; ++k) {
+        f.env_saturation = 0.35f;
+        f.sun_color = k == 0 ? Vec3{1.15f, 1.0f, 0.8f} : Vec3{0.7f, 0.9f, 1.4f};
+        clear_backbuffer(g, rtv_heap, bgs[k]);
+        r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+        g.wait();
+        if (!save_backbuffer(g, out + names[k])) ++fails;
+        luma[k] = mean_changed_luma(g, bgs[k]);
+        std::printf("saved %s%s (avatar mean luma %.1f)\n", out.c_str(), names[k], luma[k]);
+    }
+    if (!(luma[1] < luma[0] * 0.6)) {
+        std::printf("FAIL: game lighting does not darken the avatar at night\n");
+        ++fails;
+    }
 
     std::printf("renderer status: %s\n", r.status().c_str());
     std::printf(fails ? "FAIL\n" : "done\n");

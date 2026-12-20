@@ -98,4 +98,25 @@ private:
     std::string m_status{"not searched yet"};
 };
 
+// The game's main directional light (sun / moon), read from the scene's via.render.DirectionalLight components.
+struct SunSnapshot {
+    bool valid{false};
+    Vec3 to_light{0.3f, 0.8f, 0.5f}; // world space, unit, pointing towards the light
+    Vec3 color{1, 1, 1};             // linear, normalized to luminance 1
+    float intensity{0.0f};           // game units (only compared between lights)
+    int lights{0};                   // enabled directional lights seen
+    std::string name;                // game object name of the chosen light
+};
+
+class GameSun {
+public:
+    // Call every frame on the game thread; rescans about once per second.
+    void update();
+    const SunSnapshot& get() const { return m_sun; }
+
+private:
+    SunSnapshot m_sun;
+    int m_cooldown{0};
+};
+
 } // namespace vam

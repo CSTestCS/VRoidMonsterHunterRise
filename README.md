@@ -29,11 +29,19 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   the game camera. The game's scene depth buffer is sampled so terrain, monsters and other
   objects in front of the avatar hide it. The hunter's own body meshes are hidden; weapon, Kinsect
   and similar meshes stay visible.
+* **Lighting**: the plugin reads the game's strongest `via.render.DirectionalLight` (direction, color,
+  color temperature) for the key light. Each frame the renderer also copies the game's finished image
+  before drawing the avatar, shrinks it to a 64-pixel-wide light map, and lights the avatar from the
+  area around it on screen. This follows the game's exposure, time of day, weather, shade and local
+  light such as fire.
+* **Physics**: VRM spring bones (VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`) are
+  simulated with the avatar's own sphere and capsule colliders, in world space. A setting controls
+  how much the hunter's travel through the world swings them.
 * **Menu**: `reframework/autorun/VRoidAvatar_UI.lua` reads and writes
   `reframework/data/VRoidAvatar/settings.json`. The plugin reports its state in `status.json`.
 
-Limitations: DirectX 12 mode only, no spring bones (hair and skirt physics) or facial expressions,
-toon lighting instead of the game's lighting, and only the local player is replaced.
+Limitations: DirectX 12 mode only, no facial expressions, no shadows cast onto the avatar, springs
+collide only with the avatar's own body, and only the local player is replaced.
 
 ## Test render
 
@@ -42,6 +50,11 @@ toon lighting instead of the game's lighting, and only the local player is repla
 Output of `tests/render_test.cpp`: the plugin's renderer drawing pixiv's three-vrm-girl sample VRM retargeted onto a
 synthetic RE Engine skeleton (left), and the same frame with a fake game depth buffer hiding the
 lower-left quarter of the screen (right).
+
+![Game lighting test](docs/game_lighting_test.png)
+
+Game lighting: the same two sample avatars drawn over a bright daytime frame and a dark night frame.
+The light is taken from the frame itself, plus a warm or cool sun colour.
 
 ## Building
 
@@ -56,9 +69,10 @@ Tests:
 
 * `tests/core_test.cpp` (host): VRM loading, automatic bone mapping, rest-pose matching, height
   scaling, facing and left/right checks, posed limb directions and bone-length preservation,
-  using a synthetic RE Engine style skeleton.
+  using a synthetic RE Engine style skeleton. Spring bones: stability, collider penetration,
+  inertia while running, and the rest pose with physics off.
 * `tests/render_test.cpp` (Windows/Wine): renders a VRM with the plugin's D3D12 renderer to PNG,
-  with and without a fake scene depth buffer.
+  with and without a fake scene depth buffer, and with game lighting over a day and a night frame.
 * `tests/plugin_smoke.cpp` (Windows/Wine): loads the DLL with a fake REFramework host and checks
   initialization, the settings and status files, and background avatar loading.
 

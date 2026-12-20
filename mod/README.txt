@@ -5,6 +5,10 @@ Plays as your own VRoid / VRM avatar instead of the hunter. The avatar copies th
 animations in real time, keeps its own body proportions and is automatically resized to your
 hunter's height. Your weapon, Palamute and Palico stay as they are.
 
+The avatar is lit by the game: it takes the colour of the game's sun and the brightness and
+colour of its surroundings (day, night, shade, caves, fire and lava glow). Hair, skirts and
+accessories move with the physics (spring bones) that VRoid Studio puts into the avatar.
+
 Nothing to convert, no command prompt: drop your .vrm file in a folder and play.
 
 
@@ -39,7 +43,7 @@ IN-GAME
 -------
 F7           show / hide the avatar (hunter comes back when hidden)
 Insert       opens the REFramework menu -> "Script Generated UI" -> "VRoid Avatar":
-             pick between several avatars, change size, brightness, etc.
+             pick between several avatars, change size, lighting, physics, etc.
 
 
 TROUBLESHOOTING
@@ -57,9 +61,14 @@ The REFramework menu "VRoid Avatar" section shows a status report. Also useful:
 * A limb bends the wrong way -> open hunter_skeleton.txt and correct the bone in bone_map.json
   (same folder), e.g.  { "leftLowerArm": "L_Forearm" }, then press "Reload avatar".
 * Feet float or sink        -> Size & position > Height offset.
+* Avatar too bright / dark  -> Lighting > Exposure. "Use the game's lighting" off = fixed toon lighting.
+* Hair swings too much when running or wirebugging -> Physics > Inertia (lower).
+  Hair sticks out or is too floppy -> Physics > Gravity / Stiffness.
 
-Limitations: hair/skirt physics (VRM spring bones) and facial expressions are not simulated;
-the avatar uses its own toon shading, so it does not pick up the game's lights or shadows.
+Limitations: facial expressions are not animated. The game's lighting is matched from the
+picture the game draws, so the avatar does not receive sharp shadows cast onto it (e.g. a branch
+shadow on its face), and very bright HUD elements right next to it can tint it slightly.
+Physics collides only with the avatar's own body, not with the ground or monsters.
 Only your own hunter is replaced, other players see the normal hunter.
 
 To uninstall: disable it in Fluffy Mod Manager or delete

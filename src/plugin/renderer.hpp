@@ -30,6 +30,13 @@ struct FrameData {
     Vec3 light_dir{0.3f, 0.8f, 0.5f}; // towards the light, world space
     bool flip_winding{false};
     float depth_bias{0.0005f};
+
+    // lighting from the game: the avatar is lit by the game's sun color and by light estimated from the game's own
+    // frame around it (follows time of day, weather, caves, shade, fire...). Off: fixed toon lighting.
+    bool game_light{true};
+    Vec3 sun_color{1, 1, 1};   // linear, luminance ~1
+    float env_exposure{1.0f};  // multiplies the light estimated from the frame
+    float env_saturation{0.35f};// 0: grey light, 1: full color of the surroundings
 };
 
 class AvatarRenderer {

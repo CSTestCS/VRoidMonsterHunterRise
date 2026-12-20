@@ -15,6 +15,8 @@ local defaults = {
     shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
     match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
     toggle_key = "F7",
+    game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
+    physics = true, physics_inertia = 0.5, physics_gravity = 1.0, physics_stiffness = 1.0,
 }
 for k, v in pairs(defaults) do
     if settings[k] == nil then settings[k] = v end
@@ -87,11 +89,27 @@ re.on_draw_ui(function()
         imgui.tree_pop()
     end
 
-    if imgui.tree_node("Look") then
-        slider("Brightness", "brightness", 0.2, 2.0)
+    if imgui.tree_node("Lighting") then
+        checkbox("Use the game's lighting", "game_lighting",
+            "Light the avatar with the game's sun color and the light around it (time of day, shade, caves, fire).\nOff: fixed toon lighting.")
+        if settings.game_lighting then
+            slider("Exposure", "light_exposure", 0.3, 2.5, "Overall brightness of the light taken from the game")
+            slider("Light color", "light_saturation", 0.0, 1.0, "How much the surroundings' colors tint the avatar")
+        end
+        slider("Direct light", "brightness", 0.2, 2.0)
         slider("Ambient light", "ambient", 0.0, 1.0)
         slider("Toon shadow strength", "shade_strength", 0.0, 1.0)
         checkbox("Hidden behind scenery", "occlusion", "Uses the game's depth buffer so walls and monsters can cover the avatar")
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Physics (hair, skirt, accessories)") then
+        checkbox("Enable physics", "physics", "Uses the spring bones set up in the VRM (VRoid Studio sets these up for hair and clothes)")
+        if settings.physics then
+            slider("Inertia", "physics_inertia", 0.0, 1.0, "How much running, jumping and wirebug moves swing hair and clothes")
+            slider("Gravity", "physics_gravity", 0.0, 3.0, "Multiplies the avatar's own gravity settings")
+            slider("Stiffness", "physics_stiffness", 0.2, 3.0, "Higher = springs return to shape faster")
+        end
         imgui.tree_pop()
     end
 
@@ -135,6 +153,10 @@ re.on_draw_ui(function()
     if status.retarget_ok then imgui.text(string.format("  Scale: %.3f", status.scale or 0)) end
     imgui.text("  Renderer: " .. tostring(status.renderer or "?"))
     imgui.text("  Scenery depth: " .. tostring(status.depth or "?"))
+    if settings.game_lighting and status.sun then
+        imgui.text("  Game sun: " .. (status.sun.found and (tostring(status.sun.name) .. " (" .. tostring(status.sun.lights) .. " lights)") or "not found, using a default direction"))
+    end
+    if status.spring_bones then imgui.text("  Physics bones: " .. tostring(status.spring_bones)) end
     for _, n in ipairs(status.notes or {}) do imgui.text("  Note: " .. n) end
     if status.mapping and imgui.tree_node("Bone mapping") then
         for k, v in pairs(status.mapping) do imgui.text(k .. " = " .. v) end

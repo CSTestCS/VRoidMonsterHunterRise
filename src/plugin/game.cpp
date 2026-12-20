@@ -533,4 +533,109 @@ void SceneDepthFinder::update(uint32_t bw, uint32_t bh) {
     m_cooldown = r ? 30 : 180;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Sun
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+// Approximate black body color (linear RGB, max channel 1) for 1000-40000 K.
+Vec3 kelvin_to_rgb(float kelvin) {
+    const float t = std::clamp(kelvin, 1000.0f, 40000.0f) / 100.0f;
+    float r, g, b;
+    if (t <= 66.0f) {
+        r = 255.0f;
+        g = 99.4708025861f * std::log(t) - 161.1195681661f;
+        b = t <= 19.0f ? 0.0f : 138.5177312231f * std::log(t - 10.0f) - 305.0447927307f;
+    } else {
+        r = 329.698727446f * std::pow(t - 60.0f, -0.1332047592f);
+        g = 288.1221695283f * std::pow(t - 60.0f, -0.0755148492f);
+        b = 255.0f;
+    }
+    auto lin = [](float v) {
+        v = std::clamp(v / 255.0f, 0.0f, 1.0f);
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
+    return {lin(r), lin(g), lin(b)};
+}
+
+float luminance(const Vec3& c) { return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.0722f; }
+
+} // namespace
+
+void GameSun::update() {
+    if (m_cooldown-- > 0) return;
+    m_cooldown = 60;
+
+    SunSnapshot best;
+    static auto get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
+    void* sm = re::native_singleton("via.SceneManager");
+    void* type = re::system_type("via.render.DirectionalLight");
+    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) {
+        m_sun = best;
+        return;
+    }
+    void* scene = re::invoke(get_current_scene, sm).ptr();
+    if (!re::is_managed(scene)) {
+        m_sun = best;
+        return;
+    }
+    void* lights = re::call(scene, "findComponents(System.Type)", type).ptr();
+    const int n = std::min(re::array_count(lights), 64);
+    float best_score = -1.0f;
+    for (int i = 0; i < n; ++i) {
+        void* light = re::array_element(lights, i);
+        if (!re::is_managed(light)) continue;
+        const auto en = re::call(light, "get_Enabled");
+        if (en.ok && !en.boolean()) continue;
+        void* go = re::call(light, "get_GameObject").ptr();
+        if (!re::is_managed(go)) continue;
+        if (const auto dr = re::call(go, "get_Draw"); dr.ok && !dr.boolean()) continue;
+        void* xf = re::call(go, "get_Transform").ptr();
+        if (!re::is_managed(xf)) continue;
+        const auto rr = re::call(xf, "get_Rotation");
+        if (!rr.ok) continue;
+        float q[4];
+        std::memcpy(q, rr.bytes, sizeof(q));
+        Quat rot{q[0], q[1], q[2], q[3]};
+        if (!std::isfinite(rot.x) || !std::isfinite(rot.w) || std::fabs(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w - 1.0f) > 0.1f) continue;
+        rot = normalize(rot);
+        ++best.lights;
+
+        Vec3 color{1, 1, 1};
+        if (const auto c = re::call(light, "get_Color"); c.ok) {
+            float f[3];
+            std::memcpy(f, c.bytes, sizeof(f));
+            if (std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]) && f[0] >= 0 && f[1] >= 0 && f[2] >= 0 && f[0] + f[1] + f[2] > 1e-4f) {
+                color = {f[0], f[1], f[2]};
+            }
+        }
+        if (const auto bb = re::call(light, "get_BlackBodyRadiation"); bb.ok && bb.boolean()) {
+            if (const auto t = re::call(light, "get_Temperature"); t.ok) {
+                const Vec3 k = kelvin_to_rgb(t.as<float>());
+                color = {color.x * k.x, color.y * k.y, color.z * k.z};
+            }
+        }
+        float intensity = 1.0f;
+        if (const auto it = re::call(light, "get_Intensity"); it.ok) {
+            const float v = it.as<float>();
+            if (std::isfinite(v) && v >= 0.0f) intensity = v;
+        }
+        const float score = intensity * luminance(color);
+        if (score <= best_score) continue;
+        best_score = score;
+
+        // lights shine along their local -Z (like cameras); the sun is above the horizon
+        Vec3 to_light = normalize(rot.rotate({0, 0, 1}));
+        if (to_light.y < 0.0f) to_light = to_light * -1.0f;
+        const float lum = luminance(color);
+        best.valid = true;
+        best.to_light = to_light;
+        best.color = lum > 1e-5f ? color * (1.0f / lum) : Vec3{1, 1, 1};
+        best.color = {std::min(best.color.x, 3.0f), std::min(best.color.y, 3.0f), std::min(best.color.z, 3.0f)};
+        best.intensity = intensity;
+        best.name = re::read_string(re::call(go, "get_Name").ptr());
+    }
+    m_sun = best;
+}
+
 } // namespace vam

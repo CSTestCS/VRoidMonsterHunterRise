@@ -30,7 +30,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -54,6 +54,15 @@ struct Settings {
     float depth_bias{0.0005f};
     int reload{0};
     std::string toggle_key{"F7"};
+    // lighting
+    bool game_lighting{true};
+    float light_exposure{1.0f};
+    float light_saturation{0.35f};
+    // physics
+    bool physics{true};
+    float physics_inertia{0.5f};
+    float physics_gravity{1.0f};
+    float physics_stiffness{1.0f};
 
     void from_json(const json& j) {
         enabled = j.value("enabled", enabled);
@@ -83,6 +92,13 @@ struct Settings {
         depth_bias = std::clamp(j.value("depth_bias", depth_bias), 0.0f, 0.05f);
         reload = j.value("reload", reload);
         toggle_key = j.value("toggle_key", toggle_key);
+        game_lighting = j.value("game_lighting", game_lighting);
+        light_exposure = std::clamp(j.value("light_exposure", light_exposure), 0.1f, 4.0f);
+        light_saturation = std::clamp(j.value("light_saturation", light_saturation), 0.0f, 1.0f);
+        physics = j.value("physics", physics);
+        physics_inertia = std::clamp(j.value("physics_inertia", physics_inertia), 0.0f, 1.0f);
+        physics_gravity = std::clamp(j.value("physics_gravity", physics_gravity), 0.0f, 5.0f);
+        physics_stiffness = std::clamp(j.value("physics_stiffness", physics_stiffness), 0.0f, 5.0f);
     }
 
     json to_json() const {
@@ -103,7 +119,14 @@ struct Settings {
                     {"latency_frames", latency_frames},
                     {"depth_bias", depth_bias},
                     {"reload", reload},
-                    {"toggle_key", toggle_key}};
+                    {"toggle_key", toggle_key},
+                    {"game_lighting", game_lighting},
+                    {"light_exposure", light_exposure},
+                    {"light_saturation", light_saturation},
+                    {"physics", physics},
+                    {"physics_inertia", physics_inertia},
+                    {"physics_gravity", physics_gravity},
+                    {"physics_stiffness", physics_stiffness}};
     }
 };
 
@@ -213,6 +236,10 @@ struct State {
 
     MeshHider hider;
     SceneDepthFinder depth;
+    GameSun sun;
+    Vec3 sun_dir_smoothed{0, 0, 0};
+    Vec3 sun_color_smoothed{1, 1, 1};
+    LARGE_INTEGER last_tick{};
     bool hidden_applied{false};
     bool key_down{false};
     std::vector<Mat4> palette;
@@ -319,6 +346,16 @@ void write_status() {
     s["notes"] = g->rt_notes;
     s["scale"] = g->rt_ok ? g->retargeter.last_scale() : 0.0f;
     s["depth"] = g->depth.status();
+    {
+        const auto& sun = g->sun.get();
+        s["sun"] = json{{"found", sun.valid},
+                        {"lights", sun.lights},
+                        {"name", sun.name},
+                        {"intensity", sun.intensity},
+                        {"color", {sun.color.x, sun.color.y, sun.color.z}},
+                        {"to_light", {sun.to_light.x, sun.to_light.y, sun.to_light.z}}};
+    }
+    s["spring_bones"] = g->rt_ok ? g->retargeter.spring_joint_count() : 0;
     {
         std::lock_guard lk{g->mtx};
         s["renderer"] = g->renderer_status;
@@ -497,6 +534,17 @@ void on_begin_rendering() {
         rs.height_offset = st.settings.height_offset;
         rs.match_rest_pose = st.settings.match_rest_pose;
         rs.retarget_fingers = st.settings.fingers;
+        rs.physics = st.settings.physics;
+        rs.physics_inertia = st.settings.physics_inertia;
+        rs.physics_gravity = st.settings.physics_gravity;
+        rs.physics_stiffness = st.settings.physics_stiffness;
+        {
+            LARGE_INTEGER now, freq;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&freq);
+            rs.dt = st.last_tick.QuadPart ? (float)((double)(now.QuadPart - st.last_tick.QuadPart) / (double)freq.QuadPart) : 1.0f / 60.0f;
+            st.last_tick = now;
+        }
         st.retargeter.update(pose, rs, st.palette);
 
         const CameraSnapshot cam = read_camera();
@@ -532,11 +580,33 @@ void on_begin_rendering() {
         fd.flip_winding = st.settings.flip_winding;
         fd.depth_bias = st.settings.depth_bias;
         {
-            // light from above, slightly behind and to the left of the camera
+            // default: light from above, slightly behind and to the left of the camera
             const Mat4 inv_view = cam.view.inverse();
             const Vec3 right = normalize(inv_view.transform_dir({1, 0, 0}));
             const Vec3 back = normalize(inv_view.transform_dir({0, 0, 1}));
-            fd.light_dir = normalize(Vec3{0, 1, 0} * 0.8f + back * 0.55f - right * 0.3f);
+            Vec3 dir = normalize(Vec3{0, 1, 0} * 0.8f + back * 0.55f - right * 0.3f);
+            Vec3 color{1, 1, 1};
+            if (st.settings.game_lighting) {
+                st.sun.update();
+                const auto& sun = st.sun.get();
+                if (sun.valid) {
+                    dir = sun.to_light;
+                    color = sun.color;
+                }
+            }
+            // smooth changes (light switches between areas, time of day)
+            if (length(st.sun_dir_smoothed) < 0.5f) {
+                st.sun_dir_smoothed = dir;
+                st.sun_color_smoothed = color;
+            } else {
+                st.sun_dir_smoothed = normalize(st.sun_dir_smoothed + (dir - st.sun_dir_smoothed) * 0.05f);
+                st.sun_color_smoothed = st.sun_color_smoothed + (color - st.sun_color_smoothed) * 0.05f;
+            }
+            fd.light_dir = st.settings.game_lighting ? st.sun_dir_smoothed : dir;
+            fd.game_light = st.settings.game_lighting;
+            fd.sun_color = st.sun_color_smoothed;
+            fd.env_exposure = st.settings.light_exposure;
+            fd.env_saturation = st.settings.light_saturation;
         }
         if (fd.scene_depth) fd.scene_depth->AddRef(); // owned by the queued frame
         push_frame(std::move(fd));

@@ -21,6 +21,14 @@ struct RetargetSettings {
     float height_offset{0.0f};   // meters, added to the avatar's vertical position
     bool match_rest_pose{true};  // bend the avatar's rest pose to the game rest pose (A-pose vs T-pose)
     bool retarget_fingers{true};
+
+    // spring bone physics (hair, skirts, accessories)
+    bool physics{true};
+    float physics_inertia{0.7f};  // 0: the avatar's movement through the world does not swing springs, 1: full inertia
+    float physics_gravity{1.0f};  // multiplies the avatar's own gravity settings
+    float physics_stiffness{1.0f};// multiplies the avatar's own stiffness settings
+    float dt{1.0f / 60.0f};       // seconds since the last update
+    bool physics_reset{false};    // snap springs to their rest pose this update (teleports, cutscenes)
 };
 
 struct SourcePose {
@@ -47,6 +55,7 @@ public:
     bool sides_swapped() const { return m_sides_swapped; }
     float base_scale() const { return m_base_scale; }
     float last_scale() const { return m_last_scale; }
+    size_t spring_joint_count() const { return m_sj.size(); }
 
 private:
     const VrmModel* m_avatar{nullptr};
@@ -76,6 +85,30 @@ private:
     float m_last_scale{1.0f};
 
     std::vector<Mat4> m_node_world;
+
+    // ---- spring bones ----
+    struct SpringJointRt {
+        int node{-1};
+        int spring{-1};
+        Vec3 tail_dir{};   // unit, node local
+        float length{0};   // unscaled
+        float stiffness{1}, gravity_power{0}, drag{0.4f}, hit_radius{0};
+        Vec3 gravity_dir{0, -1, 0}; // avatar model space (before facing alignment)
+        Vec3 cur{}, prev{};         // tail positions in simulation space
+        bool init{false};
+    };
+    std::vector<SpringJointRt> m_sj;
+    std::vector<int> m_sj_of_node; // spring joint index or -1
+    Quat m_align{};                // avatar model -> hunter model facing rotation
+    Vec3 m_prev_hips{};
+    bool m_have_prev_hips{false};
+    float m_prev_dt{1.0f / 60.0f};
+
+    void setup_springs();
+    void reset_springs() {
+        for (auto& j : m_sj) j.init = false;
+        m_have_prev_hips = false;
+    }
 };
 
 } // namespace vam

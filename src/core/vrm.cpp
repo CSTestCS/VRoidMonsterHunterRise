@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -489,6 +490,136 @@ void load_humanoid(const json& doc, VrmModel& m) {
     }
 }
 
+// ---- spring bones ----------------------------------------------------------------------------------------
+Vec3 read_xyz(const json& v, const Vec3& def) {
+    if (v.is_array() && v.size() >= 3) return {v[0].get<float>(), v[1].get<float>(), v[2].get<float>()};
+    if (v.is_object()) return {v.value("x", def.x), v.value("y", def.y), v.value("z", def.z)};
+    return def;
+}
+
+void load_springs(const json& doc, VrmModel& m) {
+    const auto& ext = doc.value("extensions", json::object());
+    const int n = (int)m.nodes.size();
+    auto valid_node = [&](const json& v) { return v.is_number_integer() && v.get<int>() >= 0 && v.get<int>() < n; };
+
+    if (ext.contains("VRMC_springBone")) {
+        const auto& sb = ext["VRMC_springBone"];
+        for (const auto& c : sb.value("colliders", json::array())) {
+            VrmCollider col;
+            if (!c.contains("node") || !valid_node(c["node"])) {
+                m.colliders.push_back(col); // keep indices aligned; node -1 is ignored
+                continue;
+            }
+            col.node = c["node"].get<int>();
+            const auto& shape = c.value("shape", json::object());
+            if (shape.contains("capsule")) {
+                const auto& cap = shape["capsule"];
+                col.capsule = true;
+                col.offset = read_xyz(cap.value("offset", json::array()), {});
+                col.tail = read_xyz(cap.value("tail", json::array()), {});
+                col.radius = cap.value("radius", 0.0f);
+            } else if (shape.contains("sphere")) {
+                const auto& sp = shape["sphere"];
+                col.offset = read_xyz(sp.value("offset", json::array()), {});
+                col.radius = sp.value("radius", 0.0f);
+            }
+            m.colliders.push_back(col);
+        }
+        std::vector<std::vector<int>> groups;
+        for (const auto& g : sb.value("colliderGroups", json::array())) {
+            std::vector<int> ids;
+            for (const auto& c : g.value("colliders", json::array())) {
+                if (c.is_number_integer() && c.get<int>() >= 0 && c.get<int>() < (int)m.colliders.size()) ids.push_back(c.get<int>());
+            }
+            groups.push_back(std::move(ids));
+        }
+        for (const auto& sp : sb.value("springs", json::array())) {
+            VrmSpring spring;
+            if (sp.contains("center") && valid_node(sp["center"])) spring.center = sp["center"].get<int>();
+            for (const auto& g : sp.value("colliderGroups", json::array())) {
+                if (g.is_number_integer() && g.get<int>() >= 0 && g.get<int>() < (int)groups.size()) {
+                    for (int c : groups[g.get<int>()]) spring.colliders.push_back(c);
+                }
+            }
+            const auto& joints = sp.value("joints", json::array());
+            // each joint except the last is simulated, with the next joint as its tail and its own parameters
+            for (size_t k = 0; k + 1 < joints.size(); ++k) {
+                const auto& j = joints[k];
+                const auto& t = joints[k + 1];
+                if (!j.contains("node") || !valid_node(j["node"]) || !t.contains("node") || !valid_node(t["node"])) break;
+                VrmSpringJoint sj;
+                sj.node = j["node"].get<int>();
+                sj.tail_node = t["node"].get<int>();
+                sj.stiffness = j.value("stiffness", 1.0f);
+                sj.gravity_power = j.value("gravityPower", 0.0f);
+                sj.gravity_dir = normalize(read_xyz(j.value("gravityDir", json::array()), {0, -1, 0}));
+                sj.drag = j.value("dragForce", 0.5f);
+                sj.hit_radius = j.value("hitRadius", 0.0f);
+                spring.joints.push_back(sj);
+            }
+            if (!spring.joints.empty()) m.springs.push_back(std::move(spring));
+        }
+    } else if (ext.contains("VRM") && ext["VRM"].contains("secondaryAnimation")) {
+        // VRM 0.x values are in Unity coordinates: z is reversed relative to glTF
+        const auto& sa = ext["VRM"]["secondaryAnimation"];
+        std::vector<std::vector<int>> groups;
+        for (const auto& g : sa.value("colliderGroups", json::array())) {
+            std::vector<int> ids;
+            if (g.contains("node") && valid_node(g["node"])) {
+                for (const auto& c : g.value("colliders", json::array())) {
+                    VrmCollider col;
+                    col.node = g["node"].get<int>();
+                    const Vec3 o = read_xyz(c.value("offset", json::object()), {});
+                    col.offset = {o.x, o.y, -o.z};
+                    col.radius = c.value("radius", 0.0f);
+                    ids.push_back((int)m.colliders.size());
+                    m.colliders.push_back(col);
+                }
+            }
+            groups.push_back(std::move(ids));
+        }
+        for (const auto& bg : sa.value("boneGroups", json::array())) {
+            VrmSpring spring;
+            if (bg.contains("center") && valid_node(bg["center"])) spring.center = bg["center"].get<int>();
+            for (const auto& g : bg.value("colliderGroups", json::array())) {
+                if (g.is_number_integer() && g.get<int>() >= 0 && g.get<int>() < (int)groups.size()) {
+                    for (int c : groups[g.get<int>()]) spring.colliders.push_back(c);
+                }
+            }
+            VrmSpringJoint proto;
+            proto.stiffness = bg.value("stiffiness", bg.value("stiffness", 1.0f));
+            proto.gravity_power = bg.value("gravityPower", 0.0f);
+            const Vec3 gd = read_xyz(bg.value("gravityDir", json::object()), {0, -1, 0});
+            proto.gravity_dir = normalize(Vec3{gd.x, gd.y, -gd.z});
+            proto.drag = bg.value("dragForce", 0.4f);
+            proto.hit_radius = bg.value("hitRadius", 0.02f);
+            // every node below each root bone is simulated, with its first child as the tail (UniVRM 0.x behavior)
+            std::function<void(int)> rec = [&](int node) {
+                VrmSpringJoint sj = proto;
+                sj.node = node;
+                const auto& nd = m.nodes[node];
+                if (!nd.children.empty()) {
+                    sj.tail_node = nd.children.front();
+                } else {
+                    // virtual tail 7 cm further along the parent -> node direction (in the node's local space)
+                    Vec3 dir = nd.translation;
+                    if (length(dir) < 1e-6f) dir = {0, 0.07f, 0};
+                    dir = normalize(dir) * 0.07f;
+                    sj.virtual_tail = nd.rotation.inverse().rotate(dir);
+                    const Vec3 sc = nd.scale;
+                    if (sc.x > 1e-6f && sc.y > 1e-6f && sc.z > 1e-6f) sj.virtual_tail = {sj.virtual_tail.x / sc.x, sj.virtual_tail.y / sc.y, sj.virtual_tail.z / sc.z};
+                }
+                spring.joints.push_back(sj);
+                for (int c : nd.children) rec(c);
+            };
+            for (const auto& b : bg.value("bones", json::array())) {
+                if (valid_node(b)) rec(b.get<int>());
+            }
+            if (!spring.joints.empty()) m.springs.push_back(std::move(spring));
+        }
+    }
+}
+
 void load_meshes(const Glb& glb, const AccessorReader& reader, VrmModel& m) {
     const auto& doc = glb.doc;
     const auto& nodes = doc.value("nodes", json::array());
@@ -639,6 +770,7 @@ VrmModel load_vrm(const std::vector<uint8_t>& file_bytes) {
     VrmModel m;
     load_nodes(glb.doc, m);
     load_humanoid(glb.doc, m);
+    load_springs(glb.doc, m);
     load_materials(glb.doc, m);
     load_images(glb, reader, m);
     load_meshes(glb, reader, m);

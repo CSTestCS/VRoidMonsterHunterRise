@@ -67,6 +67,32 @@ struct VrmPaletteEntry {
     Mat4 inverse_bind{};
 };
 
+// Spring bones (VRM 0.x secondaryAnimation / VRM 1.0 VRMC_springBone), converted to glTF node space.
+struct VrmCollider {
+    int node{-1};
+    Vec3 offset{};       // node local
+    float radius{0.0f};
+    bool capsule{false};
+    Vec3 tail{};         // node local, capsule only
+};
+
+struct VrmSpringJoint {
+    int node{-1};        // simulated node (its rotation is driven)
+    int tail_node{-1};   // node at the end of the bone, or -1 for a virtual tail
+    Vec3 virtual_tail{}; // node local tail position when tail_node < 0
+    float stiffness{1.0f};
+    float gravity_power{0.0f};
+    Vec3 gravity_dir{0, -1, 0}; // model space
+    float drag{0.4f};
+    float hit_radius{0.02f};
+};
+
+struct VrmSpring {
+    std::vector<VrmSpringJoint> joints; // parents before children
+    std::vector<int> colliders;         // indices into VrmModel::colliders
+    int center{-1};                     // VRM "center" node (parsed, not used: see Retargeter)
+};
+
 struct VrmModel {
     int vrm_version{0}; // 0 = VRM 0.x, 1 = VRM 1.0
     std::string title;
@@ -78,6 +104,8 @@ struct VrmModel {
     std::vector<VrmImage> images;
     std::vector<VrmPaletteEntry> palette;
     std::array<int, (size_t)HumanBone::Count> human_bones{}; // node index or -1
+    std::vector<VrmCollider> colliders;
+    std::vector<VrmSpring> springs;
 
     VrmModel() { human_bones.fill(-1); }
 
