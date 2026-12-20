@@ -2,6 +2,7 @@
 // Build: see tests/build_and_run.sh (Linux). Usage: core_test <avatar.vrm> [out_prefix]
 #include <cstdio>
 #include <cmath>
+#include <unordered_map>
 #include <fstream>
 #include <map>
 #include <string>
@@ -324,6 +325,79 @@ int main(int argc, char** argv) {
               "shape mapping fails for a skeleton facing along X (%s)", m2.c_str());
         std::string why;
         CHECK(mapping_plausible(auto_map_skeleton(fk.joints), fk.joints, &why), "named mapping implausible: %s", why.c_str());
+    }
+
+    // Monster Hunter Rise hunter skeleton names (Root > Cog > Waist_00 ..., L_Arm_00..03, L_Leg_00..03, IK targets on the root)
+    {
+        std::vector<SkeletonJoint> J;
+        std::unordered_map<std::string, int> ix;
+        auto add = [&](const std::string& name, const std::string& parent, Vec3 p) {
+            SkeletonJoint j;
+            j.name = name;
+            j.parent = parent.empty() ? -1 : ix.at(parent);
+            j.rest_pos = p;
+            ix[name] = (int)J.size();
+            J.push_back(j);
+        };
+        add("Root", "", {0, 0, 0});
+        add("Cog", "Root", {0, 1.05f, 0});
+        add("Waist_00", "Cog", {0, 1.05f, 0});
+        add("Spine_00", "Waist_00", {0, 1.05f, 0});
+        add("Spine_01", "Spine_00", {0, 1.2f, 0});
+        add("Neck_00", "Spine_01", {0, 1.43f, -0.05f});
+        add("Neck_00_S", "Neck_00", {0, 1.43f, -0.05f});
+        add("Head_00", "Neck_00", {0, 1.55f, -0.02f});
+        for (int side = 0; side < 2; ++side) {
+            const std::string s = side ? "R_" : "L_";
+            const float x = side ? -1.0f : 1.0f;
+            add(s + "Arm_00", "Spine_01", {0.04f * x, 1.4f, -0.02f});
+            add(s + "Arm_01", s + "Arm_00", {0.185f * x, 1.42f, -0.02f});
+            add(s + "Arm_01_T", s + "Arm_01", {0.184f * x, 1.42f, -0.02f});
+            add(s + "Arm_02", s + "Arm_01", {0.46f * x, 1.42f, -0.02f});
+            add(s + "Arm_02_T", s + "Arm_02", {0.65f * x, 1.42f, -0.02f});
+            add(s + "Arm_03", s + "Arm_02", {0.72f * x, 1.42f, -0.02f});
+            add(s + "Weapon_00", s + "Arm_03", {0.72f * x, 1.42f, -0.02f});
+            for (int f = 0; f < 15; ++f) {
+                char nm[32];
+                std::snprintf(nm, sizeof nm, "%sFinger_%02d", s.c_str(), f);
+                add(nm, f % 3 == 0 ? s + "Arm_03" : J.back().name, {(0.75f + 0.03f * (f % 3)) * x, 1.42f, 0.02f * (f / 3) - 0.04f});
+            }
+            add(s + "Leg_00", "Waist_00", {0.1f * x, 0.86f, 0});
+            add(s + "Leg_00_W", "Waist_00", {0.1f * x, 0.86f, 0});
+            add(s + "Leg_01", s + "Leg_00", {0.1f * x, 0.46f, 0});
+            add(s + "Leg_02", s + "Leg_01", {0.1f * x, 0.1f, 0});
+            add(s + "Leg_03", s + "Leg_02", {0.1f * x, 0.0f, 0.11f});
+            add(s + "Foot_IK", "Root", {0.02f * x, 0, 0});
+        }
+        add("LookAt", "Root", {0, 0, 0});
+        add("PL_Cam", "Root", {0, 0, 0});
+        std::string method;
+        const HumanMap mh = auto_map_skeleton(J, &method);
+        std::printf("  MH Rise skeleton mapped by: %s\n", method.c_str());
+        CHECK(method == "Monster Hunter Rise bone names", "MH Rise names not recognised (%s)", method.c_str());
+        const std::pair<HumanBone, const char*> expect[] = {
+            {HumanBone::Hips, "Waist_00"},       {HumanBone::Spine, "Spine_00"},      {HumanBone::Chest, "Spine_01"},
+            {HumanBone::Neck, "Neck_00"},        {HumanBone::Head, "Head_00"},        {HumanBone::LeftShoulder, "L_Arm_00"},
+            {HumanBone::LeftUpperArm, "L_Arm_01"}, {HumanBone::LeftLowerArm, "L_Arm_02"}, {HumanBone::LeftHand, "L_Arm_03"},
+            {HumanBone::RightHand, "R_Arm_03"},  {HumanBone::LeftUpperLeg, "L_Leg_00"}, {HumanBone::LeftLowerLeg, "L_Leg_01"},
+            {HumanBone::LeftFoot, "L_Leg_02"},   {HumanBone::RightToes, "R_Leg_03"},  {HumanBone::LeftRingProximal, "L_Finger_10"},
+            {HumanBone::RightRingProximal, "R_Finger_09"}, {HumanBone::RightLittleDistal, "R_Finger_14"}};
+        for (const auto& [b, name] : expect) {
+            const int got = mh[(size_t)b];
+            CHECK(got == ix.at(name), "MH Rise mapping: %s -> %s, expected %s", std::string{human_bone_name(b)}.c_str(),
+                  got >= 0 ? J[got].name.c_str() : "(none)", name);
+        }
+        Retargeter rm;
+        std::vector<std::string> nm;
+        CHECK(rm.setup(m, J, mh, err, nm), "MH Rise setup failed: %s", err.c_str());
+        CHECK(!rm.sides_swapped(), "MH Rise sides wrongly swapped");
+        // with the names hidden, the shape fallback must not take the root IK targets for feet
+        auto anon = J;
+        for (size_t i = 0; i < anon.size(); ++i) anon[i].name = "j" + std::to_string(i);
+        std::string m3;
+        const HumanMap am = auto_map_skeleton(anon, &m3);
+        CHECK(m3 == "shape" && am[(size_t)HumanBone::LeftFoot] == ix.at("L_Leg_02") && am[(size_t)HumanBone::RightUpperLeg] == ix.at("R_Leg_00"),
+              "shape mapping of the MH Rise skeleton wrong (%s, left foot %d)", m3.c_str(), am[(size_t)HumanBone::LeftFoot]);
     }
 
     // ---- spring bone physics ----

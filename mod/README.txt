@@ -62,7 +62,10 @@ Also useful:
 * Avatar is hidden by everything / never hidden by walls -> toggle "Hidden behind scenery".
 * Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay".
 * A limb bends the wrong way -> open hunter_skeleton.txt and correct the bone in bone_map.json
-  (same folder), e.g.  { "leftLowerArm": "L_Forearm" }, then press "Reload avatar".
+  (same folder), e.g.  { "leftLowerArm": "L_Arm_02" }, then press "Reload avatar".
+  MH Rise names: Waist_00 (hips), Spine_00/01, Neck_00, Head_00, L_Arm_00 (shoulder),
+  L_Arm_01 (upper arm), L_Arm_02 (forearm), L_Arm_03 (hand), L_Leg_00 (thigh), L_Leg_01 (shin),
+  L_Leg_02 (foot), L_Leg_03 (toes), L_Finger_00..15; R_ for the right side.
 * Feet float or sink        -> Size & position > Height offset.
 * Avatar too bright / dark  -> Lighting > Exposure. "Use the game's lighting" off = fixed toon lighting.
 * Hair swings too much when running or wirebugging -> Physics > Inertia (lower).

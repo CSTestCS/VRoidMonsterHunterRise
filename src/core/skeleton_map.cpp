@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <unordered_map>
 
 namespace vam {
 namespace {
@@ -511,8 +513,15 @@ HumanMap geometric_map_skeleton(const std::vector<SkeletonJoint>& J) {
     if (h < 0.2f) return map;
 
     // ---- feet: lowest joint on each side ----
+    // Joints hanging directly off the root (IK targets, camera, look-at helpers) sit on the ground but are not feet.
+    auto depth = [&](int i) {
+        int d = 0;
+        for (int k = J[i].parent; k >= 0 && d <= n; k = J[k].parent) ++d;
+        return d;
+    };
     int l_end = -1, r_end = -1;
     for (int i = 0; i < n; ++i) {
+        if (depth(i) < 3) continue;
         const float dx = pos(i).x - cx;
         if (dx > 0.02f * h && (l_end < 0 || pos(i).y < pos(l_end).y)) l_end = i;
         if (dx < -0.02f * h && (r_end < 0 || pos(i).y < pos(r_end).y)) r_end = i;
@@ -634,7 +643,64 @@ HumanMap geometric_map_skeleton(const std::vector<SkeletonJoint>& J) {
     return map;
 }
 
+HumanMap mhrise_map_skeleton(const std::vector<SkeletonJoint>& joints) {
+    using H = HumanBone;
+    HumanMap map;
+    map.fill(-1);
+    auto low = [](std::string s) {
+        for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+        return s;
+    };
+    std::unordered_map<std::string, int> by_name;
+    for (size_t i = 0; i < joints.size(); ++i) by_name.emplace(low(joints[i].name), (int)i);
+    auto set = [&](H b, const char* name) {
+        auto it = by_name.find(low(name));
+        if (it != by_name.end()) map[(size_t)b] = it->second;
+    };
+    // Monster Hunter Rise / Sunbreak hunter skeleton (Root > Cog > Waist_00 > Spine_00 > Spine_01 > Neck_00 > Head_00).
+    // The _W / _T / _S joints are twist and helper joints and are left alone.
+    set(H::Hips, "Waist_00");
+    set(H::Spine, "Spine_00");
+    set(H::Chest, "Spine_01");
+    set(H::Neck, "Neck_00");
+    set(H::Head, "Head_00");
+    for (int side = 0; side < 2; ++side) {
+        const std::string s = side == 0 ? "L_" : "R_";
+        auto sb = [&](H left, H right) { return side == 0 ? left : right; };
+        set(sb(H::LeftShoulder, H::RightShoulder), (s + "Arm_00").c_str());
+        set(sb(H::LeftUpperArm, H::RightUpperArm), (s + "Arm_01").c_str());
+        set(sb(H::LeftLowerArm, H::RightLowerArm), (s + "Arm_02").c_str());
+        set(sb(H::LeftHand, H::RightHand), (s + "Arm_03").c_str());
+        set(sb(H::LeftUpperLeg, H::RightUpperLeg), (s + "Leg_00").c_str());
+        set(sb(H::LeftLowerLeg, H::RightLowerLeg), (s + "Leg_01").c_str());
+        set(sb(H::LeftFoot, H::RightFoot), (s + "Leg_02").c_str());
+        set(sb(H::LeftToes, H::RightToes), (s + "Leg_03").c_str());
+        // fingers: thumb 00-02, index 03-05, middle 06-08. The left hand has a palm joint at 09 (ring 10-12,
+        // little 13-15); the right hand's palm is R_Grip_00, so its ring is 09-11 and little 12-14.
+        const int ring0 = side == 0 ? 10 : 9;
+        const int first[5] = {0, 3, 6, ring0, ring0 + 3};
+        const H base = side == 0 ? H::LeftThumbProximal : H::RightThumbProximal;
+        for (int f = 0; f < 5; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                char name[32];
+                std::snprintf(name, sizeof name, "%sFinger_%02d", s.c_str(), first[f] + k);
+                set((H)((int)base + f * 3 + k), name);
+            }
+        }
+    }
+    return map;
+}
+
 HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints, std::string* method) {
+    {
+        // Known game skeleton first: exact joint names are more reliable than any guess.
+        HumanMap mh = mhrise_map_skeleton(joints);
+        std::string why;
+        if (mapping_plausible(mh, joints, &why) || why.rfind("missing", 0) != 0) {
+            if (method) *method = "Monster Hunter Rise bone names";
+            return mh;
+        }
+    }
     Mapper m{joints};
     HumanMap by_name = m.run();
     if (mapping_plausible(by_name, joints)) {

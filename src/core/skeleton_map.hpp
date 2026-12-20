@@ -25,6 +25,9 @@ using HumanMap = std::array<int, kHumanBoneCount>; // joint index or -1
 // "names" or "shape".
 HumanMap auto_map_skeleton(const std::vector<SkeletonJoint>& joints, std::string* method = nullptr);
 
+// Exact mapping for the Monster Hunter Rise hunter skeleton (Waist_00, Spine_00, L_Arm_01, R_Leg_02 ...).
+HumanMap mhrise_map_skeleton(const std::vector<SkeletonJoint>& joints);
+
 // Name-independent mapping from the rest pose geometry (feet = lowest joints, arms = widest chains ...).
 // Fingers are not mapped.
 HumanMap geometric_map_skeleton(const std::vector<SkeletonJoint>& joints);

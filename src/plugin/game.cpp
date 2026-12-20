@@ -271,6 +271,18 @@ bool Hunter::read_pose(SourcePose& out) {
     return true;
 }
 
+std::vector<SkeletonJoint> Hunter::live_skeleton() {
+    std::vector<SkeletonJoint> sk = m_skeleton;
+    SourcePose pose;
+    if (!read_pose(pose) || pose.pos.size() != sk.size()) return sk;
+    const Quat inv = normalize(pose.root_rot).inverse();
+    for (size_t i = 0; i < sk.size(); ++i) {
+        sk[i].rest_pos = inv.rotate(pose.pos[i] - pose.root_pos);
+        sk[i].rest_rot = normalize(inv * pose.rot[i]);
+    }
+    return sk;
+}
+
 // ------------------------------------------------------------------------------------------------
 // MeshHider
 // ------------------------------------------------------------------------------------------------

@@ -21,7 +21,11 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
 * **Loading**: parses the `.vrm` (VRM 0.x and 1.0, glTF binary) at runtime: meshes, skins,
   humanoid bone map, MToon / unlit materials and textures.
 * **Retargeting**: every frame it reads the hunter's joint rotations (`via.Joint`) and maps the
-  hunter skeleton onto the VRM humanoid bones by name. Bone rotations are transferred as
+  hunter skeleton onto the VRM humanoid bones by name. MH Rise's own joint names are built in
+  (`Waist_00`, `Spine_00`/`01`, `Neck_00`, `Head_00`, `L_Arm_00`..`03` = shoulder, upper arm, forearm,
+  hand, `L_Leg_00`..`03` = thigh, shin, foot, toes, `L_Finger_00`..`15`; `R_` for the right side; taken from
+  the MH Rise reference skeleton in [Modding-Toolkit](https://github.com/NLboom0258/Modding-Toolkit)).
+  Other skeletons fall back to keyword and body-shape matching. Bone rotations are transferred as
   world-space deltas relative to each skeleton's rest pose, after first matching the avatar's
   T-pose to the hunter's A-pose. The avatar's own bone lengths are kept. The scale is
   hunter height / avatar height and follows the in-game height slider.

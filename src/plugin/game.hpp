@@ -33,6 +33,9 @@ public:
 
     // Reads the current world pose. Returns false if the hunter disappeared.
     bool read_pose(SourcePose& out);
+    // The skeleton with its current (animated) pose, relative to the player's root, as the rest pose. Used when the
+    // game's stored rest pose is unusable.
+    std::vector<SkeletonJoint> live_skeleton();
 
     void* game_object() const { return m_game_object; }
     void* transform() const { return m_transform; }

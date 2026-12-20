@@ -30,7 +30,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.1.1";
+constexpr const char* kVersion = "1.2.0";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -301,7 +301,7 @@ std::unordered_map<std::string, std::string> load_bone_overrides() {
     if (!fs::exists(p, ec)) {
         json tmpl = {{"_help",
                       "Optional. Map VRM humanoid bone names to hunter joint names if the automatic matching gets one wrong. "
-                      "Joint names are listed in hunter_skeleton.txt. Example: \"leftUpperArm\": \"L_UpperArm\". Use \"none\" to unmap."}};
+                      "Joint names are listed in hunter_skeleton.txt. Example: \"leftUpperArm\": \"L_Arm_01\". Use \"none\" to unmap."}};
         write_file_atomic(p, tmpl.dump(2));
         return out;
     }
@@ -531,13 +531,37 @@ void on_begin_rendering() {
             st.rt_avatar_id = st.avatar.id;
             st.rt_skeleton_id = st.hunter.skeleton_id();
             st.rt_settings_fingers = st.settings.fingers;
-            const auto& sk = st.hunter.skeleton();
+            std::vector<SkeletonJoint> sk = st.hunter.skeleton();
             HumanMap map = auto_map_skeleton(sk, &st.map_method);
             apply_overrides(map, sk, load_bone_overrides());
-            write_skeleton_dump(sk, map);
             st.rt_notes.clear();
             st.rt_error.clear();
+            std::string why;
+            bool live_rest = false;
+            if (!mapping_plausible(map, sk, &why) && why.rfind("missing", 0) != 0) {
+                // the bones are all there but the stored rest pose does not look like a body: use the live pose
+                auto live = st.hunter.live_skeleton();
+                if (mapping_plausible(map, live)) {
+                    re::log_warn("Hunter rest pose unusable (%s); using the current pose instead", why.c_str());
+                    sk = std::move(live);
+                    live_rest = true;
+                }
+            }
+            write_skeleton_dump(sk, map);
             st.rt_ok = st.retargeter.setup(*st.avatar.model, sk, map, st.rt_error, st.rt_notes);
+            if (!st.rt_ok && !live_rest && st.rt_error.rfind("Could not find", 0) != 0) {
+                // e.g. invalid rest pose heights: retry once with the live pose
+                auto live = st.hunter.live_skeleton();
+                std::string err2;
+                std::vector<std::string> notes2;
+                if (st.retargeter.setup(*st.avatar.model, live, map, err2, notes2)) {
+                    st.rt_ok = true;
+                    st.rt_error.clear();
+                    st.rt_notes = std::move(notes2);
+                    live_rest = true;
+                }
+            }
+            if (live_rest) st.rt_notes.insert(st.rt_notes.begin(), "The game's rest pose was unusable; the hunter's pose at load time is used instead.");
             st.rt_notes.insert(st.rt_notes.begin(), "Hunter bones matched by " + st.map_method + " (" + std::to_string(sk.size()) + " joints).");
             if (!st.rt_ok) re::log_error("%s", st.rt_error.c_str());
             write_status();
