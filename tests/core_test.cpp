@@ -391,6 +391,32 @@ int main(int argc, char** argv) {
         std::vector<std::string> nm;
         CHECK(rm.setup(m, J, mh, err, nm), "MH Rise setup failed: %s", err.c_str());
         CHECK(!rm.sides_swapped(), "MH Rise sides wrongly swapped");
+        // MH Rise's rest pose has the hips at the model origin and the feet ~1 m below it: the avatar must still
+        // stand where the hunter stands (this once put the avatar's hips 1 km up).
+        {
+            auto origin_hips = J;
+            const float hy = J[ix.at("Waist_00")].rest_pos.y;
+            for (auto& j : origin_hips) j.rest_pos.y -= hy;
+            Retargeter ro;
+            std::vector<std::string> no;
+            CHECK(ro.setup(m, origin_hips, mh, err, no), "MH Rise (hips at origin) setup failed: %s", err.c_str());
+            SourcePose sp;
+            sp.root_pos = {-1498.9f, -0.25f, -1491.4f};
+            sp.root_rot = Quat::axis_angle({0, 1, 0}, 0.8f);
+            for (const auto& j : J) {
+                sp.pos.push_back(sp.root_pos + sp.root_rot.rotate(j.rest_pos));
+                sp.rot.push_back(sp.root_rot);
+            }
+            std::vector<Mat4> pal;
+            for (int i = 0; i < 30; ++i) ro.update(sp, settings, pal);
+            const Vec3 ah = ro.node_world()[m.bone(HumanBone::Hips)].get_translation();
+            const Vec3 hh = sp.pos[ix.at("Waist_00")];
+            const Vec3 af = ro.node_world()[m.bone(HumanBone::LeftFoot)].get_translation();
+            std::printf("  MH Rise hips-at-origin: hunter hips y %.2f, avatar hips y %.2f, avatar foot y %.2f (ground %.2f)\n", hh.y, ah.y,
+                        af.y, sp.root_pos.y);
+            CHECK(std::fabs(ah.y - hh.y) < 0.25f && length(Vec3{ah.x - hh.x, 0, ah.z - hh.z}) < 0.1f, "avatar hips not at the hunter's hips");
+            CHECK(af.y > sp.root_pos.y - 0.05f && af.y < sp.root_pos.y + 0.3f, "avatar feet not on the ground");
+        }
         // with the names hidden, the shape fallback must not take the root IK targets for feet
         auto anon = J;
         for (size_t i = 0; i < anon.size(); ++i) anon[i].name = "j" + std::to_string(i);

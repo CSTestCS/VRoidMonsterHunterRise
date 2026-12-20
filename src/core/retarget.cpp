@@ -201,11 +201,17 @@ bool Retargeter::setup(const VrmModel& avatar, const std::vector<SkeletonJoint>&
         if (m_map[bi] >= 0) m_src_rest_inv[bi] = normalize(m_skel[m_map[bi]].rest_rot).inverse();
     }
 
-    // ---- hips height ratio (absolute heights above each model's origin) ----
-    const float a_hips_y = a_pos[m_hips_node].y;
-    const float h_hips_y = spos(H::Hips).y;
+    // ---- hips height ratio ----
+    // Measured from the ankles up, not from each model's origin: a skeleton's origin can be anywhere (MH Rise's
+    // rest pose has the hips at the origin and the feet below it).
+    const float a_hips_y = a_pos[m_hips_node].y - a_ankle_y;
+    const float h_hips_y = spos(H::Hips).y - h_ankle_y;
     m_src_hips_height = std::max(h_hips_y, 1e-3f);
     m_hips_ratio = std::max(a_hips_y, 1e-3f) / m_src_hips_height; // multiplied by the scale at runtime
+    if (!std::isfinite(m_hips_ratio) || m_hips_ratio < 0.2f || m_hips_ratio > 5.0f) {
+        notes.push_back("Leg length ratio looked wrong (" + std::to_string(m_hips_ratio) + "); using the height ratio instead.");
+        m_hips_ratio = a_height / h_height;
+    }
 
     // ---- chain used to detect the hunter's live height (character creator height slider, object scale) ----
     m_chain_segments.clear();
