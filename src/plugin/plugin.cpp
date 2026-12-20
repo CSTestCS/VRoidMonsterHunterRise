@@ -1,0 +1,648 @@
+// VRoid Avatar for Monster Hunter Rise - REFramework plugin entry point.
+//
+// Game thread  (pre "BeginRendering"): settings, hunter skeleton, retargeting, camera, depth lookup, mesh hiding.
+// Render thread (on_present):           D3D12 upload + drawing of the avatar into the back buffer.
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <sstream>
+
+#include "../../third_party/json.hpp"
+#include "../core/retarget.hpp"
+#include "../core/skeleton_map.hpp"
+#include "../core/vrm.hpp"
+#include "game.hpp"
+#include "re_api.hpp"
+#include "renderer.hpp"
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+using namespace vam;
+
+namespace {
+
+constexpr const char* kVersion = "1.0.0";
+
+// ----------------------------------------------------------------------------------------------
+// Settings
+// ----------------------------------------------------------------------------------------------
+struct Settings {
+    bool enabled{true};
+    std::string avatar;
+    float scale{1.0f};
+    float height_offset{0.0f};
+    float brightness{1.0f};
+    float ambient{0.25f};
+    float shade_strength{1.0f};
+    bool occlusion{true};
+    bool hide_hunter{true};
+    bool hide_hunter_shadow{false};
+    std::vector<std::string> keep_visible{"wp", "weapon", "insect", "bottle", "kinsect", "shell"};
+    bool fingers{true};
+    bool match_rest_pose{true};
+    bool flip_winding{false};
+    int latency_frames{0};
+    float depth_bias{0.0005f};
+    int reload{0};
+    std::string toggle_key{"F7"};
+
+    void from_json(const json& j) {
+        enabled = j.value("enabled", enabled);
+        avatar = j.value("avatar", avatar);
+        scale = std::clamp(j.value("scale", scale), 0.1f, 5.0f);
+        height_offset = std::clamp(j.value("height_offset", height_offset), -2.0f, 2.0f);
+        brightness = std::clamp(j.value("brightness", brightness), 0.0f, 4.0f);
+        ambient = std::clamp(j.value("ambient", ambient), 0.0f, 2.0f);
+        shade_strength = std::clamp(j.value("shade_strength", shade_strength), 0.0f, 1.0f);
+        occlusion = j.value("occlusion", occlusion);
+        hide_hunter = j.value("hide_hunter", hide_hunter);
+        hide_hunter_shadow = j.value("hide_hunter_shadow", hide_hunter_shadow);
+        if (j.contains("keep_visible") && j["keep_visible"].is_array()) {
+            keep_visible.clear();
+            for (const auto& k : j["keep_visible"]) {
+                if (k.is_string()) {
+                    std::string s = k.get<std::string>();
+                    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+                    keep_visible.push_back(s);
+                }
+            }
+        }
+        fingers = j.value("fingers", fingers);
+        match_rest_pose = j.value("match_rest_pose", match_rest_pose);
+        flip_winding = j.value("flip_winding", flip_winding);
+        latency_frames = std::clamp(j.value("latency_frames", latency_frames), 0, 3);
+        depth_bias = std::clamp(j.value("depth_bias", depth_bias), 0.0f, 0.05f);
+        reload = j.value("reload", reload);
+        toggle_key = j.value("toggle_key", toggle_key);
+    }
+
+    json to_json() const {
+        return json{{"enabled", enabled},
+                    {"avatar", avatar},
+                    {"scale", scale},
+                    {"height_offset", height_offset},
+                    {"brightness", brightness},
+                    {"ambient", ambient},
+                    {"shade_strength", shade_strength},
+                    {"occlusion", occlusion},
+                    {"hide_hunter", hide_hunter},
+                    {"hide_hunter_shadow", hide_hunter_shadow},
+                    {"keep_visible", keep_visible},
+                    {"fingers", fingers},
+                    {"match_rest_pose", match_rest_pose},
+                    {"flip_winding", flip_winding},
+                    {"latency_frames", latency_frames},
+                    {"depth_bias", depth_bias},
+                    {"reload", reload},
+                    {"toggle_key", toggle_key}};
+    }
+};
+
+int vk_from_name(const std::string& n) {
+    if (n.size() >= 2 && (n[0] == 'F' || n[0] == 'f')) {
+        const int f = std::atoi(n.c_str() + 1);
+        if (f >= 1 && f <= 24) return VK_F1 + f - 1;
+    }
+    if (n.size() == 1 && std::isalnum((unsigned char)n[0])) return std::toupper((unsigned char)n[0]);
+    return 0;
+}
+
+// ----------------------------------------------------------------------------------------------
+// Paths / files
+// ----------------------------------------------------------------------------------------------
+fs::path g_data_dir;   // <game>/reframework/data/VRoidAvatar
+fs::path g_avatar_dir; // <game>/reframework/data/VRoidAvatar/avatars
+
+std::string utf8(const fs::path& p) {
+    auto u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+fs::path from_utf8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+bool write_file_atomic(const fs::path& p, const std::string& text) {
+    std::error_code ec;
+    fs::path tmp = p;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f << text;
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        fs::remove(p, ec);
+        fs::rename(tmp, p, ec);
+    }
+    return !ec;
+}
+
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+std::vector<std::string> list_avatars() {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(g_avatar_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        // compare in the native (wide) encoding: narrow conversion fails for non-ASCII names
+        auto ext = it->path().extension().native();
+        for (auto& c : ext) c = static_cast<std::remove_reference_t<decltype(c)>>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+        if (ext.size() == 4 && ext[0] == '.' && ext[1] == 'v' && ext[2] == 'r' && ext[3] == 'm') {
+            try {
+                out.push_back(utf8(it->path().filename()));
+            } catch (...) {
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// ----------------------------------------------------------------------------------------------
+// State
+// ----------------------------------------------------------------------------------------------
+struct LoadedAvatar {
+    std::string file;
+    std::shared_ptr<VrmModel> model;
+    uint64_t id{0};
+};
+
+struct State {
+    Settings settings;
+    fs::file_time_type settings_mtime{};
+    int settings_poll{0};
+    int status_poll{0};
+    int settings_rev{0};
+
+    // avatar loading (game thread owns these)
+    std::string requested_avatar;
+    int requested_reload{-1};
+    std::future<LoadedAvatar> loading;
+    bool is_loading{false};
+    LoadedAvatar avatar;
+    std::string load_error;
+    uint64_t next_avatar_id{1};
+
+    // retargeting
+    Hunter hunter;
+    Retargeter retargeter;
+    uint64_t rt_avatar_id{0};
+    uint64_t rt_skeleton_id{0};
+    bool rt_settings_fingers{true};
+    int rt_reload{0};
+    bool rt_ok{false};
+    std::string rt_error;
+    std::vector<std::string> rt_notes;
+    bool hunter_present{false};
+
+    MeshHider hider;
+    SceneDepthFinder depth;
+    bool hidden_applied{false};
+    bool key_down{false};
+    std::vector<Mat4> palette;
+
+    // shared with the render thread
+    std::mutex mtx;
+    std::deque<FrameData> frames;
+    std::shared_ptr<VrmModel> gpu_wanted; // model the render thread should upload
+    uint64_t gpu_wanted_id{0};
+    std::atomic<uint64_t> gpu_ready_id{0};
+    std::atomic<uint32_t> bb_w{0}, bb_h{0};
+    std::string gpu_error;
+    std::string renderer_status;
+
+    AvatarRenderer renderer; // render thread only
+    uint64_t gpu_uploaded_id{0};
+    int renderer_type{-1};
+};
+
+State* g{nullptr};
+
+// ----------------------------------------------------------------------------------------------
+// Settings & status files
+// ----------------------------------------------------------------------------------------------
+void save_settings() {
+    write_file_atomic(g_data_dir / "settings.json", g->settings.to_json().dump(2));
+    std::error_code ec;
+    g->settings_mtime = fs::last_write_time(g_data_dir / "settings.json", ec);
+    ++g->settings_rev;
+}
+
+void poll_settings(bool force = false) {
+    if (!force && ++g->settings_poll < 30) return;
+    g->settings_poll = 0;
+    const fs::path p = g_data_dir / "settings.json";
+    std::error_code ec;
+    if (!fs::exists(p, ec)) {
+        save_settings();
+        return;
+    }
+    const auto mt = fs::last_write_time(p, ec);
+    if (ec || (!force && mt == g->settings_mtime)) return;
+    g->settings_mtime = mt;
+    try {
+        const auto text = read_file(p);
+        if (!text.empty()) g->settings.from_json(json::parse(text));
+    } catch (const std::exception& e) {
+        re::log_warn("settings.json: %s", e.what());
+    }
+}
+
+std::unordered_map<std::string, std::string> load_bone_overrides() {
+    std::unordered_map<std::string, std::string> out;
+    const fs::path p = g_data_dir / "bone_map.json";
+    std::error_code ec;
+    if (!fs::exists(p, ec)) {
+        json tmpl = {{"_help",
+                      "Optional. Map VRM humanoid bone names to hunter joint names if the automatic matching gets one wrong. "
+                      "Joint names are listed in hunter_skeleton.txt. Example: \"leftUpperArm\": \"L_UpperArm\". Use \"none\" to unmap."}};
+        write_file_atomic(p, tmpl.dump(2));
+        return out;
+    }
+    try {
+        const auto j = json::parse(read_file(p));
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (it.key().rfind('_', 0) == 0 || !it.value().is_string()) continue;
+            out[it.key()] = it.value().get<std::string>();
+        }
+    } catch (const std::exception& e) {
+        re::log_warn("bone_map.json: %s", e.what());
+    }
+    return out;
+}
+
+void write_skeleton_dump(const std::vector<SkeletonJoint>& sk, const HumanMap& map) {
+    std::ostringstream o;
+    o << "Hunter skeleton (" << sk.size() << " joints). Use these names in bone_map.json if needed.\n\n";
+    o << "Automatic humanoid mapping:\n";
+    for (size_t b = 0; b < kHumanBoneCount; ++b) {
+        o << "  " << kHumanBoneNames[b] << " = " << (map[b] >= 0 ? sk[map[b]].name : std::string{"(none)"}) << "\n";
+    }
+    o << "\nAll joints (index, name, parent, rest position):\n";
+    for (size_t i = 0; i < sk.size(); ++i) {
+        o << "  " << i << "\t" << sk[i].name << "\t" << (sk[i].parent >= 0 ? sk[sk[i].parent].name : std::string{"-"}) << "\t"
+          << sk[i].rest_pos.x << ", " << sk[i].rest_pos.y << ", " << sk[i].rest_pos.z << "\n";
+    }
+    write_file_atomic(g_data_dir / "hunter_skeleton.txt", o.str());
+}
+
+void write_status() {
+    json s;
+    s["version"] = kVersion;
+    s["settings_rev"] = g->settings_rev;
+    s["avatars"] = list_avatars();
+    s["avatar_file"] = g->avatar.file;
+    s["avatar_title"] = g->avatar.model ? g->avatar.model->title : "";
+    s["avatar_author"] = g->avatar.model ? g->avatar.model->author : "";
+    s["loading"] = g->is_loading;
+    s["load_error"] = g->load_error;
+    s["hunter_found"] = g->hunter_present;
+    s["hunter_joints"] = g->hunter.skeleton().size();
+    s["retarget_ok"] = g->rt_ok;
+    s["retarget_error"] = g->rt_error;
+    s["notes"] = g->rt_notes;
+    s["scale"] = g->rt_ok ? g->retargeter.last_scale() : 0.0f;
+    s["depth"] = g->depth.status();
+    {
+        std::lock_guard lk{g->mtx};
+        s["renderer"] = g->renderer_status;
+        s["gpu_error"] = g->gpu_error;
+    }
+    s["gpu_ready"] = g->gpu_ready_id.load() != 0 && g->gpu_ready_id.load() == g->avatar.id;
+    json meshes = json::array();
+    for (const auto& [name, hidden] : g->hider.last_scan()) meshes.push_back(json{{"name", name}, {"hidden", hidden}});
+    s["hunter_meshes"] = meshes;
+    if (g->rt_ok) {
+        json m = json::object();
+        const auto& sk = g->hunter.skeleton();
+        const auto& map = g->retargeter.map();
+        for (size_t b = 0; b < kHumanBoneCount; ++b) {
+            if (map[b] >= 0 && (size_t)map[b] < sk.size()) m[std::string{kHumanBoneNames[b]}] = sk[map[b]].name;
+        }
+        s["mapping"] = m;
+    }
+    write_file_atomic(g_data_dir / "status.json", s.dump(2));
+}
+
+// ----------------------------------------------------------------------------------------------
+// Game thread
+// ----------------------------------------------------------------------------------------------
+void start_loading(const std::string& file) {
+    g->is_loading = true;
+    g->load_error.clear();
+    const uint64_t id = g->next_avatar_id++;
+    const fs::path path = g_avatar_dir / from_utf8(file);
+    g->loading = std::async(std::launch::async, [file, path, id]() {
+        LoadedAvatar out;
+        out.file = file;
+        out.id = id;
+        out.model = std::make_shared<VrmModel>(load_vrm_file(utf8(path)));
+        return out;
+    });
+}
+
+void update_avatar_loading() {
+    auto& st = *g;
+    // choose the avatar file
+    std::string want = st.settings.avatar;
+    if (want.empty() || !fs::exists(g_avatar_dir / from_utf8(want))) {
+        const auto list = list_avatars();
+        want = list.empty() ? std::string{} : list.front();
+    }
+
+    if (st.is_loading) {
+        if (st.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        st.is_loading = false;
+        try {
+            st.avatar = st.loading.get();
+            st.load_error.clear();
+            re::log_info("Loaded avatar %s (%s)", st.avatar.file.c_str(), st.avatar.model->title.c_str());
+            std::lock_guard lk{st.mtx};
+            st.gpu_wanted = st.avatar.model;
+            st.gpu_wanted_id = st.avatar.id;
+        } catch (const std::exception& e) {
+            st.load_error = e.what();
+            st.avatar = {};
+            re::log_error("Failed to load avatar: %s", e.what());
+        }
+        return;
+    }
+
+    if (want.empty()) {
+        if (st.requested_avatar != want) {
+            st.requested_avatar = want;
+            st.load_error = "No avatar found. Put a .vrm file into reframework\\data\\VRoidAvatar\\avatars";
+        }
+        return;
+    }
+
+    if (want != st.requested_avatar || st.settings.reload != st.requested_reload) {
+        st.requested_avatar = want;
+        st.requested_reload = st.settings.reload;
+        start_loading(want);
+    }
+}
+
+bool is_reverse_z(const Mat4& proj) {
+    float a[4], b[4];
+    proj.transform4({0, 0, -1}, a);
+    proj.transform4({0, 0, -100}, b);
+    if (a[3] <= 0 && b[3] <= 0) {
+        proj.transform4({0, 0, 1}, a);
+        proj.transform4({0, 0, 100}, b);
+    }
+    if (std::fabs(a[3]) < 1e-6f || std::fabs(b[3]) < 1e-6f) return true;
+    return a[2] / a[3] > b[2] / b[3];
+}
+
+void restore_hunter() {
+    if (g->hidden_applied) {
+        g->hider.restore();
+        g->hidden_applied = false;
+    }
+}
+
+// Frames own one reference to their scene depth resource.
+void push_frame(FrameData&& fd) {
+    std::lock_guard lk{g->mtx};
+    g->frames.push_back(std::move(fd));
+    const size_t keep = (size_t)g->settings.latency_frames + 1;
+    while (g->frames.size() > keep) {
+        if (g->frames.front().scene_depth) g->frames.front().scene_depth->Release();
+        g->frames.pop_front();
+    }
+}
+
+void on_begin_rendering() {
+    if (g == nullptr) return;
+    auto& st = *g;
+    try {
+        poll_settings();
+
+        // hotkey toggle
+        if (const int vk = vk_from_name(st.settings.toggle_key)) {
+            const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (down && !st.key_down) {
+                st.settings.enabled = !st.settings.enabled;
+                save_settings();
+            }
+            st.key_down = down;
+        }
+
+        update_avatar_loading();
+
+        if (++st.status_poll >= 30) {
+            st.status_poll = 0;
+            write_status();
+        }
+
+        const bool gpu_ready = st.avatar.model && st.gpu_ready_id.load() == st.avatar.id;
+        st.hunter_present = st.hunter.refresh();
+
+        if (!st.settings.enabled || !st.avatar.model || !st.hunter_present) {
+            restore_hunter();
+            push_frame(FrameData{});
+            return;
+        }
+
+        // (re)build the retargeter when the avatar, skeleton or bone settings change
+        if (st.rt_avatar_id != st.avatar.id || st.rt_skeleton_id != st.hunter.skeleton_id() || st.rt_settings_fingers != st.settings.fingers ||
+            st.settings.reload != st.rt_reload) {
+            st.rt_reload = st.settings.reload;
+            st.rt_avatar_id = st.avatar.id;
+            st.rt_skeleton_id = st.hunter.skeleton_id();
+            st.rt_settings_fingers = st.settings.fingers;
+            const auto& sk = st.hunter.skeleton();
+            HumanMap map = auto_map_skeleton(sk);
+            apply_overrides(map, sk, load_bone_overrides());
+            write_skeleton_dump(sk, map);
+            st.rt_notes.clear();
+            st.rt_error.clear();
+            st.rt_ok = st.retargeter.setup(*st.avatar.model, sk, map, st.rt_error, st.rt_notes);
+            if (!st.rt_ok) re::log_error("%s", st.rt_error.c_str());
+            write_status();
+        }
+
+        if (!st.rt_ok) {
+            restore_hunter();
+            push_frame(FrameData{});
+            return;
+        }
+
+        SourcePose pose;
+        if (!st.hunter.read_pose(pose)) {
+            restore_hunter();
+            push_frame(FrameData{});
+            return;
+        }
+
+        RetargetSettings rs;
+        rs.user_scale = st.settings.scale;
+        rs.height_offset = st.settings.height_offset;
+        rs.match_rest_pose = st.settings.match_rest_pose;
+        rs.retarget_fingers = st.settings.fingers;
+        st.retargeter.update(pose, rs, st.palette);
+
+        const CameraSnapshot cam = read_camera();
+        if (!cam.valid) {
+            restore_hunter();
+            push_frame(FrameData{});
+            return;
+        }
+
+        if (st.settings.occlusion) st.depth.update(st.bb_w.load(), st.bb_h.load());
+
+        // Only hide the hunter once the avatar can actually be drawn.
+        if (gpu_ready && st.settings.hide_hunter) {
+            st.hider.set_keep_patterns(st.settings.keep_visible);
+            st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
+            st.hider.apply(st.hunter.game_object());
+            st.hidden_applied = true;
+        } else {
+            restore_hunter();
+        }
+
+        FrameData fd;
+        fd.draw = gpu_ready;
+        fd.view_proj = cam.proj * cam.view;
+        fd.camera_pos = cam.position;
+        fd.reverse_z = is_reverse_z(cam.proj);
+        fd.palette = st.palette;
+        fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
+        fd.occlusion = st.settings.occlusion;
+        fd.brightness = st.settings.brightness;
+        fd.ambient = st.settings.ambient;
+        fd.shade_strength = st.settings.shade_strength;
+        fd.flip_winding = st.settings.flip_winding;
+        fd.depth_bias = st.settings.depth_bias;
+        {
+            // light from above, slightly behind and to the left of the camera
+            const Mat4 inv_view = cam.view.inverse();
+            const Vec3 right = normalize(inv_view.transform_dir({1, 0, 0}));
+            const Vec3 back = normalize(inv_view.transform_dir({0, 0, 1}));
+            fd.light_dir = normalize(Vec3{0, 1, 0} * 0.8f + back * 0.55f - right * 0.3f);
+        }
+        if (fd.scene_depth) fd.scene_depth->AddRef(); // owned by the queued frame
+        push_frame(std::move(fd));
+    } catch (const std::exception& e) {
+        re::log_error("frame update failed: %s", e.what());
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Render thread
+// ----------------------------------------------------------------------------------------------
+void on_present() {
+    if (g == nullptr) return;
+    auto& st = *g;
+    const auto* rd = re::param()->renderer_data;
+    if (rd == nullptr) return;
+    st.renderer_type = rd->renderer_type;
+    if (rd->renderer_type != REFRAMEWORK_RENDERER_D3D12) {
+        std::lock_guard lk{st.mtx};
+        st.renderer_status = "The game is running in DirectX 11 mode. Switch Graphics > \"DirectX\" to DX12 in the game's display settings.";
+        return;
+    }
+
+    IDXGISwapChain3* sc = nullptr;
+    if (rd->swapchain) ((IUnknown*)rd->swapchain)->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc);
+    if (!sc) return;
+    const bool ok = st.renderer.ensure_device((ID3D12Device*)rd->device, (ID3D12CommandQueue*)rd->command_queue, sc);
+    sc->Release(); // the swap chain outlives us; the renderer keeps a non-owning pointer
+
+    std::shared_ptr<VrmModel> upload;
+    uint64_t upload_id = 0;
+    FrameData frame;
+    bool have_frame = false;
+    {
+        std::lock_guard lk{st.mtx};
+        st.renderer_status = st.renderer.status();
+        if (st.gpu_wanted && st.gpu_wanted_id != st.gpu_uploaded_id) {
+            upload = st.gpu_wanted;
+            upload_id = st.gpu_wanted_id;
+        }
+        if (!st.frames.empty()) {
+            frame = st.frames.front();
+            if (frame.scene_depth) frame.scene_depth->AddRef();
+            have_frame = true;
+        }
+    }
+    if (!ok) {
+        if (frame.scene_depth) frame.scene_depth->Release();
+        return;
+    }
+
+    if (upload) {
+        std::string err;
+        if (st.renderer.set_model(*upload, err)) {
+            st.gpu_ready_id = upload_id;
+        } else {
+            std::lock_guard lk{st.mtx};
+            st.gpu_error = err;
+        }
+        st.gpu_uploaded_id = upload_id;
+    }
+
+    if (have_frame) {
+        st.renderer.render(frame);
+        st.bb_w = st.renderer.backbuffer_width();
+        st.bb_h = st.renderer.backbuffer_height();
+    }
+    if (frame.scene_depth) frame.scene_depth->Release();
+}
+
+void on_device_reset() {
+    if (g) g->renderer.on_device_reset();
+}
+
+fs::path game_dir() {
+    wchar_t buf[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, buf, (DWORD)std::size(buf));
+    return fs::path{buf}.parent_path();
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) void reframework_plugin_required_version(REFrameworkPluginVersion* version) {
+    // Only APIs that exist since plugin API 1.5 (2023) are used.
+    version->major = REFRAMEWORK_PLUGIN_VERSION_MAJOR;
+    version->minor = 5;
+    version->patch = 0;
+}
+
+extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFrameworkPluginInitializeParam* param) {
+    re::init(param);
+
+    g_data_dir = game_dir() / "reframework" / "data" / "VRoidAvatar";
+    g_avatar_dir = g_data_dir / "avatars";
+    std::error_code ec;
+    fs::create_directories(g_avatar_dir, ec);
+
+    g = new State();
+    poll_settings(true);
+    write_status();
+
+    const auto* f = param->functions;
+    f->on_pre_application_entry("BeginRendering", on_begin_rendering);
+    f->on_present(on_present);
+    f->on_device_reset(on_device_reset);
+
+    re::log_info("VRoid Avatar %s loaded. Avatars folder: %s", kVersion, utf8(g_avatar_dir).c_str());
+    return true;
+}

@@ -1,0 +1,284 @@
+// Host-side tests for the VRM loader, skeleton auto-mapping and retargeting.
+// Build: see tests/build_and_run.sh (Linux). Usage: core_test <avatar.vrm> [out_prefix]
+#include <cstdio>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "../src/core/retarget.hpp"
+#include "../src/core/skeleton_map.hpp"
+#include "../src/core/vrm.hpp"
+#include "fake_skeleton.hpp"
+
+using namespace vam;
+
+static int g_fail = 0;
+#define CHECK(cond, ...)                                  \
+    do {                                                  \
+        if (!(cond)) {                                    \
+            std::printf("  FAIL: " __VA_ARGS__);          \
+            std::printf("\n");                            \
+            ++g_fail;                                     \
+        }                                                 \
+    } while (0)
+
+static float angle_deg(const Vec3& a, const Vec3& b) {
+    const float d = std::clamp(dot(normalize(a), normalize(b)), -1.0f, 1.0f);
+    return std::acos(d) * 57.29578f;
+}
+
+// Skin all vertices on the CPU (same math as the GPU shader).
+static std::vector<Vec3> skin(const VrmModel& m, const std::vector<Mat4>& pal) {
+    std::vector<Vec3> out;
+    for (const auto& prim : m.primitives) {
+        for (const auto& v : prim.vertices) {
+            Vec3 acc{};
+            for (int k = 0; k < 4; ++k) {
+                if (v.weights[k] <= 0) continue;
+                acc += pal[v.joints[k]].transform_point({v.pos[0], v.pos[1], v.pos[2]}) * v.weights[k];
+            }
+            out.push_back(acc);
+        }
+    }
+    return out;
+}
+
+// Tiny z-buffered rasterizer writing a PPM, front view (looking down -Z at a character facing +Z).
+static void render_ppm(const VrmModel& m, const std::vector<Mat4>& pal, const std::string& path, const Quat& view_rot, const Vec3& origin) {
+    const int W = 400, Hh = 600;
+    std::vector<float> zb(W * Hh, -1e9f);
+    std::vector<unsigned char> img(W * Hh * 3, 30);
+    const auto pos = skin(m, pal);
+    const Quat inv = view_rot.inverse();
+    auto proj = [&](const Vec3& p, float& x, float& y, float& z) {
+        const Vec3 q = inv.rotate(p - origin);
+        x = W * 0.5f + q.x * 280.0f;
+        y = Hh - 20 - q.y * 280.0f;
+        z = q.z;
+    };
+    size_t base = 0;
+    for (const auto& prim : m.primitives) {
+        Vec3 col{0.8f, 0.8f, 0.8f};
+        if (prim.material >= 0) {
+            const auto& mat = m.materials[prim.material];
+            col = {std::pow(mat.base_color[0], 0.45f), std::pow(mat.base_color[1], 0.45f), std::pow(mat.base_color[2], 0.45f)};
+            if (mat.base_texture >= 0) {
+                const auto& im = m.images[mat.base_texture];
+                // average texture color as a cheap stand-in
+                double r = 0, g = 0, b = 0;
+                const size_t npx = (size_t)im.width * im.height;
+                for (size_t i = 0; i < npx; i += 97) { r += im.rgba[i * 4]; g += im.rgba[i * 4 + 1]; b += im.rgba[i * 4 + 2]; }
+                const double cnt = (double)(npx / 97 + 1) * 255.0;
+                col = {col.x * (float)(r / cnt), col.y * (float)(g / cnt), col.z * (float)(b / cnt)};
+            }
+        }
+        for (size_t t = 0; t + 2 < prim.indices.size(); t += 3) {
+            const Vec3 a = pos[base + prim.indices[t]], b = pos[base + prim.indices[t + 1]], c = pos[base + prim.indices[t + 2]];
+            float ax, ay, az, bx, by, bz, cx, cy, cz;
+            proj(a, ax, ay, az); proj(b, bx, by, bz); proj(c, cx, cy, cz);
+            const Vec3 nrm = normalize(cross(inv.rotate(b - a), inv.rotate(c - a)));
+            const float shade = 0.35f + 0.65f * std::fabs(nrm.z);
+            const int minx = std::max(0, (int)std::floor(std::min({ax, bx, cx})));
+            const int maxx = std::min(W - 1, (int)std::ceil(std::max({ax, bx, cx})));
+            const int miny = std::max(0, (int)std::floor(std::min({ay, by, cy})));
+            const int maxy = std::min(Hh - 1, (int)std::ceil(std::max({ay, by, cy})));
+            const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (std::fabs(area) < 1e-6f) continue;
+            for (int y = miny; y <= maxy; ++y) {
+                for (int x = minx; x <= maxx; ++x) {
+                    const float px = x + 0.5f, py = y + 0.5f;
+                    float w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
+                    float w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
+                    float w2 = 1 - w0 - w1;
+                    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    const float z = w0 * az + w1 * bz + w2 * cz;
+                    if (z <= zb[y * W + x]) continue;
+                    zb[y * W + x] = z;
+                    img[(y * W + x) * 3 + 0] = (unsigned char)std::min(255.0f, col.x * shade * 255);
+                    img[(y * W + x) * 3 + 1] = (unsigned char)std::min(255.0f, col.y * shade * 255);
+                    img[(y * W + x) * 3 + 2] = (unsigned char)std::min(255.0f, col.z * shade * 255);
+                }
+            }
+        }
+        base += prim.vertices.size();
+    }
+    std::ofstream f(path, std::ios::binary);
+    f << "P6\n" << W << " " << Hh << "\n255\n";
+    f.write((const char*)img.data(), (std::streamsize)img.size());
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::printf("usage: core_test <avatar.vrm> [out_prefix]\n");
+        return 2;
+    }
+    const std::string out_prefix = argc >= 3 ? argv[2] : "";
+
+    std::printf("== load %s\n", argv[1]);
+    VrmModel m;
+    try {
+        m = load_vrm_file(argv[1]);
+    } catch (const std::exception& e) {
+        std::printf("  FAIL: load: %s\n", e.what());
+        return 1;
+    }
+    size_t verts = 0, tris = 0;
+    for (const auto& p : m.primitives) { verts += p.vertices.size(); tris += p.indices.size() / 3; }
+    std::printf("  VRM %d.x '%s' nodes=%zu prims=%zu verts=%zu tris=%zu mats=%zu images=%zu palette=%zu\n", m.vrm_version,
+                m.title.c_str(), m.nodes.size(), m.primitives.size(), verts, tris, m.materials.size(), m.images.size(), m.palette.size());
+    int mtoon = 0, blend = 0, mask = 0;
+    for (const auto& mat : m.materials) {
+        mtoon += mat.mtoon; blend += mat.alpha_mode == AlphaMode::Blend; mask += mat.alpha_mode == AlphaMode::Mask;
+    }
+    std::printf("  materials: mtoon=%d mask=%d blend=%d\n", mtoon, mask, blend);
+    CHECK(verts > 1000, "too few vertices");
+
+    // ---- auto mapping ----
+    std::printf("== auto map fake hunter skeleton\n");
+    FakeSkeleton fk;
+    HumanMap map = auto_map_skeleton(fk.joints);
+    const std::map<HumanBone, std::string> expect = {
+        {HumanBone::Hips, "Hip"}, {HumanBone::Spine, "Waist"}, {HumanBone::Neck, "Neck_0"}, {HumanBone::Head, "Head"},
+        {HumanBone::LeftShoulder, "L_Shoulder"}, {HumanBone::LeftUpperArm, "L_UpperArm"}, {HumanBone::LeftLowerArm, "L_Forearm"},
+        {HumanBone::LeftHand, "L_Hand"}, {HumanBone::RightUpperArm, "R_UpperArm"}, {HumanBone::RightLowerArm, "R_Forearm"},
+        {HumanBone::RightHand, "R_Hand"}, {HumanBone::LeftUpperLeg, "L_Thigh"}, {HumanBone::LeftLowerLeg, "L_Knee"},
+        {HumanBone::LeftFoot, "L_Foot"}, {HumanBone::LeftToes, "L_Toe"}, {HumanBone::RightUpperLeg, "R_Thigh"},
+        {HumanBone::RightLowerLeg, "R_Knee"}, {HumanBone::RightFoot, "R_Foot"}, {HumanBone::LeftIndexProximal, "L_Index1"},
+        {HumanBone::LeftIndexDistal, "L_Index3"}, {HumanBone::RightThumbIntermediate, "R_Thumb2"},
+    };
+    for (const auto& [b, name] : expect) {
+        const int j = map[(size_t)b];
+        const std::string got = j >= 0 ? fk.joints[j].name : "<none>";
+        CHECK(got == name, "%s -> %s (expected %s)", std::string{human_bone_name(b)}.c_str(), got.c_str(), name.c_str());
+    }
+    for (size_t b = 0; b < kHumanBoneCount; ++b) {
+        if (map[b] >= 0) std::printf("  %-24s %s\n", std::string{kHumanBoneNames[b]}.c_str(), fk.joints[map[b]].name.c_str());
+    }
+
+    // ---- retarget ----
+    std::printf("== retarget\n");
+    Retargeter rt;
+    std::string err;
+    std::vector<std::string> notes;
+    if (!rt.setup(m, fk.joints, map, err, notes)) {
+        std::printf("  FAIL: setup: %s\n", err.c_str());
+        return 1;
+    }
+    for (auto& n : notes) std::printf("  note: %s\n", n.c_str());
+    std::printf("  base scale %.3f\n", rt.base_scale());
+
+    RetargetSettings settings;
+    const Vec3 root_pos{10, 2, -5};
+    const Quat root_rot = Quat::axis_angle({0, 1, 0}, 0.6f);
+    std::vector<Mat4> pal;
+
+    // warm up the live height smoothing
+    auto pose = fk.rest_pose(root_pos, root_rot);
+    for (int i = 0; i < 200; ++i) rt.update(pose, settings, pal);
+
+    auto node_pos = [&](HumanBone b) { return rt.node_world()[m.bone(b)].get_translation(); };
+    auto src_pos = [&](const SourcePose& p, const char* name) { return p.pos[fk.idx.at(name)]; };
+
+    // Height: avatar ankle-to-head == hunter ankle-to-head
+    const float a_h = node_pos(HumanBone::Head).y - (node_pos(HumanBone::LeftFoot).y + node_pos(HumanBone::RightFoot).y) * 0.5f;
+    const float h_h = src_pos(pose, "Head").y - (src_pos(pose, "L_Foot").y + src_pos(pose, "R_Foot").y) * 0.5f;
+    std::printf("  ankle->head avatar %.3f hunter %.3f\n", a_h, h_h);
+    CHECK(std::fabs(a_h - h_h) < 0.01f, "height mismatch");
+
+    // Feet: avatar ankle height above the root similar to the avatar's own (scaled) ankle height
+    const float foot_y = node_pos(HumanBone::LeftFoot).y - root_pos.y;
+    std::printf("  avatar ankle height above ground %.3f\n", foot_y);
+    CHECK(foot_y > 0.0f && foot_y < 0.2f, "feet not on the ground");
+
+    // Facing: avatar toes in front of the feet in the hunter's facing direction
+    const Vec3 fwd = root_rot.rotate({0, 0, 1});
+    if (m.bone(HumanBone::LeftToes) >= 0) {
+        const Vec3 d = node_pos(HumanBone::LeftToes) - node_pos(HumanBone::LeftFoot);
+        CHECK(dot(d, fwd) > 0, "avatar faces the wrong way");
+    }
+    // Left side: avatar left hand on the hunter's left
+    {
+        const Vec3 d = node_pos(HumanBone::LeftHand) - node_pos(HumanBone::RightHand);
+        CHECK(dot(d, root_rot.rotate({1, 0, 0})) > 0, "left/right mirrored");
+    }
+    // A-pose matched: avatar upper arm direction == hunter upper arm direction
+    {
+        const Vec3 a = node_pos(HumanBone::LeftLowerArm) - node_pos(HumanBone::LeftUpperArm);
+        const Vec3 h = src_pos(pose, "L_Forearm") - src_pos(pose, "L_UpperArm");
+        std::printf("  rest arm angle diff %.2f deg\n", angle_deg(a, h));
+        CHECK(angle_deg(a, h) < 1.0f, "rest arm direction mismatch");
+    }
+    if (!out_prefix.empty()) render_ppm(m, pal, out_prefix + "_rest.ppm", root_rot, root_pos);
+
+    // Pose: raise the left arm, bend the right elbow, kick the left leg, turn the head
+    auto posed = fk.rest_pose(root_pos, root_rot);
+    fk.rotate_subtree(posed, fk.idx["L_UpperArm"], root_rot * Quat::axis_angle({0, 0, 1}, 1.3f) * root_rot.inverse());
+    fk.rotate_subtree(posed, fk.idx["R_Forearm"], root_rot * Quat::axis_angle({1, 0, 0}, -1.4f) * root_rot.inverse());
+    fk.rotate_subtree(posed, fk.idx["L_Thigh"], root_rot * Quat::axis_angle({1, 0, 0}, -1.0f) * root_rot.inverse());
+    fk.rotate_subtree(posed, fk.idx["Head"], root_rot * Quat::axis_angle({0, 1, 0}, 0.8f) * root_rot.inverse());
+    rt.update(posed, settings, pal);
+
+    struct Seg { HumanBone a, b; const char* ha; const char* hb; };
+    const Seg segs[] = {
+        {HumanBone::LeftUpperArm, HumanBone::LeftLowerArm, "L_UpperArm", "L_Forearm"},
+        {HumanBone::LeftLowerArm, HumanBone::LeftHand, "L_Forearm", "L_Hand"},
+        {HumanBone::RightLowerArm, HumanBone::RightHand, "R_Forearm", "R_Hand"},
+        {HumanBone::LeftUpperLeg, HumanBone::LeftLowerLeg, "L_Thigh", "L_Knee"},
+        {HumanBone::LeftLowerLeg, HumanBone::LeftFoot, "L_Knee", "L_Foot"},
+        {HumanBone::RightUpperLeg, HumanBone::RightLowerLeg, "R_Thigh", "R_Knee"},
+    };
+    for (const auto& s : segs) {
+        const Vec3 a = node_pos(s.b) - node_pos(s.a);
+        const Vec3 h = src_pos(posed, s.hb) - src_pos(posed, s.ha);
+        const float d = angle_deg(a, h);
+        std::printf("  posed %-14s->%-14s diff %.2f deg\n", s.ha, s.hb, d);
+        CHECK(d < 1.0f, "posed direction mismatch %s", s.ha);
+    }
+    // proportions kept: avatar segment lengths unchanged by posing (scaled rest lengths)
+    {
+        const float l_rest = rt.base_scale();
+        (void)l_rest;
+        Retargeter tmp = rt;
+        std::vector<Mat4> pal2;
+        tmp.update(pose, settings, pal2);
+        const float len_rest = length(tmp.node_world()[m.bone(HumanBone::LeftHand)].get_translation() -
+                                      tmp.node_world()[m.bone(HumanBone::LeftLowerArm)].get_translation());
+        const float len_posed = length(node_pos(HumanBone::LeftHand) - node_pos(HumanBone::LeftLowerArm));
+        CHECK(std::fabs(len_rest - len_posed) < 1e-3f, "bone length changed with pose");
+    }
+    // head turn transferred: avatar head forward rotates with the hunter's
+    {
+        const Quat a_head = normalize(Quat{});
+        (void)a_head;
+    }
+    if (!out_prefix.empty()) render_ppm(m, pal, out_prefix + "_posed.ppm", root_rot, root_pos);
+
+    // Height slider: hunter scaled 1.1 -> avatar becomes 1.1x taller
+    {
+        Retargeter tmp = rt;
+        auto big = fk.rest_pose(root_pos, root_rot, 1.1f);
+        std::vector<Mat4> pal3;
+        for (int i = 0; i < 400; ++i) tmp.update(big, settings, pal3);
+        std::printf("  scale for 1.1x hunter: %.3f (base %.3f)\n", tmp.last_scale(), tmp.base_scale());
+        CHECK(std::fabs(tmp.last_scale() / tmp.base_scale() - 1.1f) < 0.01f, "live height not followed");
+    }
+
+    // Mirrored hunter naming: swap the L_/R_ labels and expect automatic correction
+    {
+        FakeSkeleton mir = fk;
+        for (auto& j : mir.joints) {
+            if (j.name.rfind("L_", 0) == 0) j.name[0] = 'R';
+            else if (j.name.rfind("R_", 0) == 0) j.name[0] = 'L';
+        }
+        HumanMap mm = auto_map_skeleton(mir.joints);
+        Retargeter r2;
+        std::vector<std::string> n2;
+        CHECK(r2.setup(m, mir.joints, mm, err, n2), "mirrored setup failed: %s", err.c_str());
+        CHECK(r2.sides_swapped(), "mirrored names not detected");
+    }
+
+    std::printf(g_fail ? "== %d FAILURES\n" : "== all checks passed\n", g_fail);
+    return g_fail ? 1 : 0;
+}

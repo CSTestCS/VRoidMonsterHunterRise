@@ -1,0 +1,145 @@
+-- VRoid Avatar for Monster Hunter Rise: in-game settings (REFramework menu, press Insert).
+-- The rendering itself is done by reframework/plugins/VRoidAvatar.dll; this script only edits
+-- reframework/data/VRoidAvatar/settings.json and shows the plugin's status.
+
+local SETTINGS = "VRoidAvatar\\settings.json"
+local STATUS = "VRoidAvatar\\status.json"
+
+local settings = json.load_file(SETTINGS) or {}
+local status = json.load_file(STATUS) or {}
+local last_rev = status.settings_rev or 0
+local frame = 0
+
+local defaults = {
+    enabled = true, avatar = "", scale = 1.0, height_offset = 0.0, brightness = 1.0, ambient = 0.25,
+    shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
+    match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
+    toggle_key = "F7",
+}
+for k, v in pairs(defaults) do
+    if settings[k] == nil then settings[k] = v end
+end
+
+local function save()
+    json.dump_file(SETTINGS, settings)
+end
+
+local function refresh_status()
+    local s = json.load_file(STATUS)
+    if s ~= nil then
+        status = s
+        -- the plugin changed settings itself (e.g. the toggle hotkey): reload them
+        if (status.settings_rev or 0) ~= last_rev then
+            last_rev = status.settings_rev or 0
+            local fresh = json.load_file(SETTINGS)
+            if fresh ~= nil then
+                for k, v in pairs(fresh) do settings[k] = v end
+            end
+        end
+    end
+end
+
+re.on_frame(function()
+    frame = frame + 1
+    if frame % 60 == 0 then refresh_status() end
+end)
+
+local function checkbox(label, key, tooltip)
+    local changed, v = imgui.checkbox(label, settings[key])
+    if changed then settings[key] = v; save() end
+    if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
+end
+
+local function slider(label, key, min, max, tooltip)
+    local changed, v = imgui.slider_float(label, settings[key], min, max)
+    if changed then settings[key] = v; save() end
+    if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
+end
+
+re.on_draw_ui(function()
+    if not imgui.tree_node("VRoid Avatar") then return end
+
+    checkbox("Show avatar (" .. tostring(settings.toggle_key) .. ")", "enabled", "Toggle in-game with the " .. tostring(settings.toggle_key) .. " key")
+
+    -- avatar picker
+    local list = status.avatars or {}
+    if #list == 0 then
+        imgui.text_colored("No avatars found!", 0xFF4040FF)
+        imgui.text("Put your .vrm files into:")
+        imgui.text("  <game folder>\\reframework\\data\\VRoidAvatar\\avatars")
+    else
+        local current = 1
+        for i, name in ipairs(list) do
+            if name == settings.avatar then current = i end
+        end
+        local changed, idx = imgui.combo("Avatar", current, list)
+        if changed then settings.avatar = list[idx]; save() end
+    end
+    if imgui.button("Reload avatar / re-scan folder") then
+        settings.reload = (settings.reload or 0) + 1
+        save()
+    end
+
+    imgui.spacing()
+    if imgui.tree_node("Size & position") then
+        slider("Size multiplier", "scale", 0.5, 1.5, "1.0 = same height as your hunter")
+        slider("Height offset (m)", "height_offset", -0.3, 0.3, "Raise or lower the avatar if its feet float or sink")
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Look") then
+        slider("Brightness", "brightness", 0.2, 2.0)
+        slider("Ambient light", "ambient", 0.0, 1.0)
+        slider("Toon shadow strength", "shade_strength", 0.0, 1.0)
+        checkbox("Hidden behind scenery", "occlusion", "Uses the game's depth buffer so walls and monsters can cover the avatar")
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Hunter") then
+        checkbox("Hide the hunter's own model", "hide_hunter")
+        checkbox("Also hide the hunter's shadow", "hide_hunter_shadow", "By default the hunter's shadow stays so the avatar has a shadow")
+        local meshes = status.hunter_meshes or {}
+        if #meshes > 0 and imgui.tree_node("Hunter parts (" .. #meshes .. ")") then
+            for _, m in ipairs(meshes) do
+                imgui.text((m.hidden and "[hidden]  " or "[visible] ") .. tostring(m.name))
+            end
+            imgui.tree_pop()
+        end
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Troubleshooting") then
+        checkbox("Animate fingers", "fingers")
+        checkbox("Match rest pose (A-pose/T-pose)", "match_rest_pose")
+        checkbox("Flip triangle winding", "flip_winding", "Turn on if the avatar looks inside-out")
+        local changed, v = imgui.slider_int("Frame delay", settings.latency_frames, 0, 3)
+        if changed then settings.latency_frames = v; save() end
+        if imgui.is_item_hovered() then imgui.set_tooltip("Increase if the avatar trails behind or ahead of the camera") end
+        local c2, b = imgui.drag_float("Depth bias", settings.depth_bias, 0.0001, 0.0, 0.05)
+        if c2 then settings.depth_bias = b; save() end
+        imgui.tree_pop()
+    end
+
+    -- status
+    imgui.spacing()
+    imgui.text("Status")
+    imgui.text("  Plugin: " .. (status.version and ("v" .. status.version) or "NOT LOADED (is VRoidAvatar.dll in reframework\\plugins?)"))
+    if status.avatar_title and status.avatar_title ~= "" then
+        imgui.text("  Avatar: " .. status.avatar_title .. (status.avatar_author ~= "" and (" by " .. status.avatar_author) or ""))
+    end
+    if status.loading then imgui.text("  Loading avatar...") end
+    if status.load_error and status.load_error ~= "" then imgui.text_colored("  " .. status.load_error, 0xFF4040FF) end
+    if status.gpu_error and status.gpu_error ~= "" then imgui.text_colored("  " .. status.gpu_error, 0xFF4040FF) end
+    imgui.text("  Hunter: " .. (status.hunter_found and (tostring(status.hunter_joints) .. " bones") or "not in game yet"))
+    if status.retarget_error and status.retarget_error ~= "" then imgui.text_colored("  " .. status.retarget_error, 0xFF4040FF) end
+    if status.retarget_ok then imgui.text(string.format("  Scale: %.3f", status.scale or 0)) end
+    imgui.text("  Renderer: " .. tostring(status.renderer or "?"))
+    imgui.text("  Scenery depth: " .. tostring(status.depth or "?"))
+    for _, n in ipairs(status.notes or {}) do imgui.text("  Note: " .. n) end
+    if status.mapping and imgui.tree_node("Bone mapping") then
+        for k, v in pairs(status.mapping) do imgui.text(k .. " = " .. v) end
+        imgui.tree_pop()
+    end
+
+    imgui.tree_pop()
+end)

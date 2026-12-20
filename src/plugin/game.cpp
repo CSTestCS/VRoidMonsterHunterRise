@@ -1,0 +1,536 @@
+#include "game.hpp"
+
+#include <windows.h>
+#include <d3d12.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <functional>
+#include <unordered_map>
+
+#include "re_api.hpp"
+
+namespace vam {
+namespace {
+
+struct JointMethods {
+    REFrameworkMethodHandle get_name{}, get_parent{}, get_position{}, get_rotation{}, get_base_local_position{},
+        get_base_local_rotation{};
+    REFrameworkMethodHandle transform_get_joints{}, transform_get_position{}, transform_get_rotation{}, transform_get_child{},
+        transform_get_next{}, transform_get_game_object{};
+    bool ok{false};
+
+    static const JointMethods& get() {
+        static JointMethods m = [] {
+            JointMethods r;
+            r.get_name = re::find_method("via.Joint", "get_Name");
+            r.get_parent = re::find_method("via.Joint", "get_Parent");
+            r.get_position = re::find_method("via.Joint", "get_Position");
+            r.get_rotation = re::find_method("via.Joint", "get_Rotation");
+            r.get_base_local_position = re::find_method("via.Joint", "get_BaseLocalPosition");
+            r.get_base_local_rotation = re::find_method("via.Joint", "get_BaseLocalRotation");
+            r.transform_get_joints = re::find_method("via.Transform", "get_Joints");
+            r.transform_get_position = re::find_method("via.Transform", "get_Position");
+            r.transform_get_rotation = re::find_method("via.Transform", "get_Rotation");
+            r.transform_get_child = re::find_method("via.Transform", "get_Child");
+            r.transform_get_next = re::find_method("via.Transform", "get_Next");
+            r.transform_get_game_object = re::find_method("via.Transform", "get_GameObject");
+            r.ok = r.get_name && r.get_parent && r.get_position && r.get_rotation && r.transform_get_joints && r.transform_get_position &&
+                   r.transform_get_rotation;
+            if (!r.ok) re::log_error("via.Joint / via.Transform methods not found");
+            return r;
+        }();
+        return m;
+    }
+};
+
+Vec3 as_vec3(const re::InvokeResult& r) {
+    float f[3];
+    std::memcpy(f, r.bytes, sizeof(f));
+    return {f[0], f[1], f[2]};
+}
+
+Quat as_quat(const re::InvokeResult& r) {
+    float f[4];
+    std::memcpy(f, r.bytes, sizeof(f));
+    Quat q{f[0], f[1], f[2], f[3]};
+    if (!std::isfinite(q.x) || !std::isfinite(q.w) || dot(q, q) < 1e-8f) return Quat::identity();
+    return normalize(q);
+}
+
+std::string lower(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------------------------------------
+// Hunter
+// ------------------------------------------------------------------------------------------------
+
+bool Hunter::refresh() {
+    const auto& jm = JointMethods::get();
+    if (!jm.ok) return false;
+
+    void* pm = re::managed_singleton("snow.player.PlayerManager");
+    if (pm == nullptr) return false;
+    void* player = re::call(pm, "findMasterPlayer").ptr();
+    if (!re::is_managed(player)) {
+        m_player = nullptr;
+        return false;
+    }
+    void* go = re::call(player, "get_GameObject").ptr();
+    if (!re::is_managed(go)) return false;
+    void* tr = re::call(go, "get_Transform").ptr();
+    if (!re::is_managed(tr)) return false;
+
+    void* joints = re::invoke(jm.transform_get_joints, tr).ptr();
+    if (re::array_count(joints) < 10) return false;
+
+    if (tr != m_transform || joints != m_joints_array || player != m_player || (int)m_joints.size() != re::array_count(joints)) {
+        m_player = player;
+        m_game_object = go;
+        m_transform = tr;
+        m_joints_array = joints;
+        if (!rebuild_skeleton(tr)) {
+            m_transform = nullptr;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Hunter::rebuild_skeleton(void* tr) {
+    const auto& jm = JointMethods::get();
+    void* arr = re::invoke(jm.transform_get_joints, tr).ptr();
+    const int n = re::array_count(arr);
+    if (n <= 0) return false;
+
+    m_joints.assign((size_t)n, nullptr);
+    std::unordered_map<void*, int> index;
+    for (int i = 0; i < n; ++i) {
+        m_joints[i] = re::array_element(arr, i);
+        index[m_joints[i]] = i;
+    }
+
+    std::vector<SkeletonJoint> sk((size_t)n);
+    std::vector<Vec3> base_pos((size_t)n);
+    std::vector<Quat> base_rot((size_t)n);
+    int bad_base = 0;
+    for (int i = 0; i < n; ++i) {
+        void* j = m_joints[i];
+        if (j == nullptr) continue;
+        sk[i].name = re::read_string(re::invoke(jm.get_name, j).ptr());
+        void* parent = re::invoke(jm.get_parent, j).ptr();
+        auto it = index.find(parent);
+        sk[i].parent = (parent != nullptr && it != index.end() && it->second != i) ? it->second : -1;
+
+        auto bp = re::invoke(jm.get_base_local_position, j);
+        auto br = re::invoke(jm.get_base_local_rotation, j);
+        if (!bp.ok || !br.ok) {
+            ++bad_base;
+        }
+        base_pos[i] = as_vec3(bp);
+        base_rot[i] = as_quat(br);
+    }
+
+    // guard against cycles in parent links
+    for (int i = 0; i < n; ++i) {
+        int p = sk[i].parent, guard = 0;
+        while (p >= 0 && guard++ < n) p = sk[p].parent;
+        if (guard >= n) sk[i].parent = -1;
+    }
+
+    // rest pose in model space (forward kinematics over base local transforms)
+    std::vector<int> state((size_t)n, 0);
+    std::function<void(int)> solve = [&](int i) {
+        if (state[i] == 2) return;
+        state[i] = 1;
+        const int p = sk[i].parent;
+        if (p >= 0 && state[p] != 1) {
+            solve(p);
+            sk[i].rest_rot = normalize(sk[p].rest_rot * base_rot[i]);
+            sk[i].rest_pos = sk[p].rest_pos + sk[p].rest_rot.rotate(base_pos[i]);
+        } else {
+            sk[i].rest_rot = base_rot[i];
+            sk[i].rest_pos = base_pos[i];
+        }
+        state[i] = 2;
+    };
+    for (int i = 0; i < n; ++i) solve(i);
+
+    if (bad_base > n / 2) {
+        re::log_warn("BaseLocal transforms unavailable for %d/%d joints; rest pose may be wrong", bad_base, n);
+    }
+
+    m_skeleton = std::move(sk);
+    ++m_skeleton_id;
+    re::log_info("Hunter skeleton: %d joints", n);
+    return true;
+}
+
+bool Hunter::read_pose(SourcePose& out) {
+    const auto& jm = JointMethods::get();
+    if (m_transform == nullptr || !re::is_managed(m_transform)) return false;
+
+    out.root_pos = as_vec3(re::invoke(jm.transform_get_position, m_transform));
+    out.root_rot = as_quat(re::invoke(jm.transform_get_rotation, m_transform));
+
+    const size_t n = m_joints.size();
+    out.pos.resize(n);
+    out.rot.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        void* j = m_joints[i];
+        if (j == nullptr) continue;
+        out.pos[i] = as_vec3(re::invoke(jm.get_position, j));
+        out.rot[i] = as_quat(re::invoke(jm.get_rotation, j));
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------
+// MeshHider
+// ------------------------------------------------------------------------------------------------
+
+void MeshHider::scan(void* game_object) {
+    const auto& jm = JointMethods::get();
+    static void* mesh_type = re::system_type("via.render.Mesh");
+    if (mesh_type == nullptr) mesh_type = re::system_type("via.render.Mesh");
+
+    std::vector<Entry> found;
+    m_scan_names.clear();
+
+    void* root_tr = re::call(game_object, "get_Transform").ptr();
+    int visited = 0;
+    std::function<void(void*, int)> visit = [&](void* tr, int depth) {
+        while (tr != nullptr && re::is_managed(tr) && visited < 1024) {
+            ++visited;
+            void* go = re::invoke(jm.transform_get_game_object, tr).ptr();
+            if (re::is_managed(go) && mesh_type != nullptr) {
+                void* mesh = re::call(go, "getComponent(System.Type)", mesh_type).ptr();
+                if (re::is_managed(mesh)) {
+                    const std::string name = re::read_string(re::call(go, "get_Name").ptr());
+                    const std::string lname = lower(name);
+                    bool keep = false;
+                    for (const auto& k : m_keep) {
+                        if (!k.empty() && lname.find(k) != std::string::npos) keep = true;
+                    }
+                    found.push_back({mesh, !keep});
+                    m_scan_names.emplace_back(name, !keep);
+                }
+            }
+            if (depth < 12) {
+                visit(re::invoke(jm.transform_get_child, tr).ptr(), depth + 1);
+            }
+            if (depth == 0) break; // do not walk the root's siblings
+            tr = re::invoke(jm.transform_get_next, tr).ptr();
+        }
+    };
+    visit(root_tr, 0);
+
+    // un-hide meshes that are no longer meant to be hidden
+    for (auto& old : m_entries) {
+        bool still = false;
+        for (auto& f : found) {
+            if (f.mesh == old.mesh && f.hide) still = true;
+        }
+        if (!still && old.hide && re::is_managed(old.mesh)) set_visible(old.mesh, true);
+    }
+    m_entries = std::move(found);
+}
+
+void MeshHider::set_visible(void* mesh, bool visible) {
+    void* arg = (void*)(uintptr_t)(visible ? 1 : 0);
+    static int mode = -1; // 0 = DrawDefault, 1 = Enabled
+    if (mode < 0) {
+        auto t = re::type_of(mesh);
+        mode = re::find_method(t, "set_DrawDefault") != nullptr ? 0 : 1;
+        re::log_info("Hiding hunter meshes with %s", mode == 0 ? "set_DrawDefault" : "set_Enabled");
+    }
+    re::call(mesh, mode == 0 ? "set_DrawDefault" : "set_Enabled", arg);
+    if (m_hide_shadows || visible) {
+        re::call(mesh, "set_DrawShadowCast", arg);
+    }
+}
+
+void MeshHider::apply(void* go) {
+    if (go == nullptr) return;
+    if (go != m_scanned_for || ++m_frames_since_scan > 45) {
+        if (go != m_scanned_for) restore();
+        m_scanned_for = go;
+        m_frames_since_scan = 0;
+        scan(go);
+    }
+    for (auto& e : m_entries) {
+        if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, false);
+    }
+}
+
+void MeshHider::restore() {
+    for (auto& e : m_entries) {
+        if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, true);
+    }
+    m_entries.clear();
+    m_scanned_for = nullptr;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Camera
+// ------------------------------------------------------------------------------------------------
+
+CameraSnapshot read_camera() {
+    CameraSnapshot c;
+    static auto get_main_view = re::find_method("via.SceneManager", "get_MainView");
+    static auto get_primary_camera = re::find_method("via.SceneView", "get_PrimaryCamera");
+    static auto get_proj = re::find_method("via.Camera", "get_ProjectionMatrix");
+    static auto get_view = re::find_method("via.Camera", "get_ViewMatrix");
+    void* sm = re::native_singleton("via.SceneManager");
+    if (sm == nullptr || !get_main_view || !get_primary_camera || !get_proj || !get_view) return c;
+    void* mv = re::invoke(get_main_view, sm).ptr();
+    if (mv == nullptr) return c;
+    void* cam = re::invoke(get_primary_camera, mv).ptr();
+    if (cam == nullptr) return c;
+    auto p = re::invoke(get_proj, cam);
+    auto v = re::invoke(get_view, cam);
+    if (!p.ok || !v.ok) return c;
+    std::memcpy(c.proj.m, p.bytes, 64);
+    std::memcpy(c.view.m, v.bytes, 64);
+    for (float f : c.proj.m) if (!std::isfinite(f)) return c;
+    for (float f : c.view.m) if (!std::isfinite(f)) return c;
+    c.position = c.view.inverse().get_translation();
+    c.valid = true;
+    return c;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Scene depth
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+bool is_depth_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool in_d3d12_module(const void* addr) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &mod) ||
+        mod == nullptr) {
+        return false;
+    }
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(mod, path, MAX_PATH);
+    return lower(path).find("d3d12") != std::string::npos;
+}
+
+ID3D12Resource* as_depth_resource(uintptr_t candidate) {
+    if (!re::readable((void*)candidate, 16)) return nullptr;
+    uintptr_t vt = 0;
+    if (!re::safe_read(candidate, vt) || !re::readable((void*)vt, 8 * 16)) return nullptr;
+    uintptr_t fn0 = 0;
+    if (!re::safe_read(vt, fn0) || !in_d3d12_module((void*)fn0)) return nullptr;
+
+    auto unk = (IUnknown*)candidate;
+    ID3D12Resource* res = nullptr;
+    if (FAILED(unk->QueryInterface(__uuidof(ID3D12Resource), (void**)&res)) || res == nullptr) return nullptr;
+    const auto desc = res->GetDesc();
+    res->Release();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !is_depth_format(desc.Format)) return nullptr;
+    if (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return nullptr;
+    if (desc.Width < 320 || desc.Height < 180 || desc.SampleDesc.Count != 1) return nullptr;
+    return res;
+}
+
+ID3D12Resource* resolve_texture(void* tex) {
+    static int cached_off = -1, cached_roff = -1;
+    if (tex == nullptr) return nullptr;
+    auto try_at = [&](int off, int roff) -> ID3D12Resource* {
+        uintptr_t container = 0;
+        if (!re::safe_read((uintptr_t)tex + off, container) || container == 0) return nullptr;
+        uintptr_t res = 0;
+        if (!re::safe_read(container + roff, res) || res == 0) return nullptr;
+        return as_depth_resource(res);
+    };
+    if (cached_off >= 0) {
+        if (auto r = try_at(cached_off, cached_roff)) return r;
+    }
+    // MH Rise: container at 0x98, native resource right after the 0x10-byte RenderResource header.
+    const int roffs[] = {0x10, 0x18, 0x20};
+    const int first[] = {0x98, 0xA0, 0xB8, 0xE0};
+    for (int off : first) {
+        for (int roff : roffs) {
+            if (auto r = try_at(off, roff)) {
+                cached_off = off;
+                cached_roff = roff;
+                return r;
+            }
+        }
+    }
+    for (int off = 0x10; off < 0x240; off += 8) {
+        for (int roff : roffs) {
+            if (auto r = try_at(off, roff)) {
+                cached_off = off;
+                cached_roff = roff;
+                re::log_info("Depth texture resource found at +0x%x/+0x%x", off, roff);
+                return r;
+            }
+        }
+        // the texture itself may hold the native pointer
+        uintptr_t direct = 0;
+        if (re::safe_read((uintptr_t)tex + off, direct) && direct) {
+            if (auto r = as_depth_resource(direct)) return r;
+        }
+    }
+    return nullptr;
+}
+
+void* find_root_layer() {
+    void* renderer = re::native_singleton("via.render.Renderer");
+    if (renderer == nullptr) return nullptr;
+    static uint32_t root_off = 0;
+    if (root_off) {
+        void* p = nullptr;
+        if (re::safe_read((uintptr_t)renderer + root_off, p) && re::is_a(p, "via.render.RenderLayer")) return p;
+    }
+    for (uint32_t i = 0; i < 0x10000; i += 8) {
+        void* p = nullptr;
+        if (!re::safe_read((uintptr_t)renderer + i, p) || p == nullptr) continue;
+        if (!re::readable(p, 0x20)) continue;
+        if (re::is_a(p, "via.render.RenderLayer")) {
+            root_off = i;
+            re::log_info("Root render layer at renderer+0x%x", i);
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// Offset of the child layer array inside via.render.RenderLayer (validated on the first layer with children)
+int g_children_off = -1;
+
+void layer_children(void* layer, std::vector<void*>& out) {
+    out.clear();
+    auto read_at = [&](int off, bool validate) {
+        uintptr_t data = 0;
+        uint32_t count = 0;
+        if (!re::safe_read((uintptr_t)layer + off, data) || !re::safe_read((uintptr_t)layer + off + 8, count)) return false;
+        if (data == 0 || count == 0 || count > 1024 || !re::readable((void*)data, count * 8)) return false;
+        std::vector<void*> tmp;
+        for (uint32_t i = 0; i < count; ++i) {
+            void* c = ((void**)data)[i];
+            if (c == nullptr) continue;
+            if (validate && !re::is_a(c, "via.render.RenderLayer")) return false;
+            tmp.push_back(c);
+        }
+        if (tmp.empty()) return false;
+        out = std::move(tmp);
+        return true;
+    };
+    if (g_children_off >= 0) {
+        read_at(g_children_off, true);
+        return;
+    }
+    for (int off = 0x20; off <= 0x100; off += 8) {
+        if (read_at(off, true)) {
+            g_children_off = off;
+            re::log_info("Render layer children at +0x%x", off);
+            return;
+        }
+    }
+}
+
+void collect_scene_layers(void* layer, int depth, std::vector<void*>& out, int& budget) {
+    if (layer == nullptr || depth > 10 || --budget < 0) return;
+    if (re::is_a(layer, "via.render.layer.Scene")) out.push_back(layer);
+    std::vector<void*> children;
+    layer_children(layer, children);
+    for (void* c : children) collect_scene_layers(c, depth + 1, out, budget);
+}
+
+} // namespace
+
+ID3D12Resource* SceneDepthFinder::find(uint32_t bw, uint32_t bh) {
+    void* root = find_root_layer();
+    if (root == nullptr) {
+        m_status = "render layer root not found";
+        return nullptr;
+    }
+    std::vector<void*> scenes;
+    int budget = 4096;
+    collect_scene_layers(root, 0, scenes, budget);
+    if (scenes.empty()) {
+        m_status = "no scene layers found";
+        return nullptr;
+    }
+
+    ID3D12Resource* best = nullptr;
+    uint64_t best_score = 0;
+    void* best_layer = nullptr;
+    void* best_tex = nullptr;
+    for (void* s : scenes) {
+        void* tex = nullptr;
+        if (!re::get_reflection_property(s, "DepthStencilTex", &tex, sizeof(tex)) || tex == nullptr) continue;
+        ID3D12Resource* r = resolve_texture(tex);
+        if (r == nullptr) continue;
+        const auto d = r->GetDesc();
+        uint64_t score = (uint64_t)d.Width * d.Height;
+        // prefer the aspect ratio of the back buffer
+        if (bw && bh) {
+            const double a = (double)d.Width / d.Height, b = (double)bw / bh;
+            if (std::abs(a - b) < 0.02) score *= 4;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = r;
+            best_layer = s;
+            best_tex = tex;
+        }
+    }
+    if (best == nullptr) {
+        m_status = "scene layers found (" + std::to_string(scenes.size()) + ") but no usable depth texture";
+        return nullptr;
+    }
+    m_layer = best_layer;
+    m_texture = best_tex;
+    const auto d = best->GetDesc();
+    m_status = "ok " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
+    return best;
+}
+
+void SceneDepthFinder::update(uint32_t bw, uint32_t bh) {
+    if (m_cooldown > 0) {
+        --m_cooldown;
+        return;
+    }
+    // revalidate the cached texture
+    if (m_resource != nullptr && m_layer != nullptr) {
+        void* tex = nullptr;
+        if (re::is_managed(m_layer) && re::get_reflection_property(m_layer, "DepthStencilTex", &tex, sizeof(tex)) && tex == m_texture &&
+            resolve_texture(tex) == m_resource) {
+            m_cooldown = 30;
+            return;
+        }
+    }
+    ID3D12Resource* r = find(bw, bh);
+    if (r != m_resource) {
+        if (m_resource) m_resource->Release();
+        m_resource = r;
+        if (m_resource) m_resource->AddRef();
+    }
+    m_cooldown = r ? 30 : 180;
+}
+
+} // namespace vam

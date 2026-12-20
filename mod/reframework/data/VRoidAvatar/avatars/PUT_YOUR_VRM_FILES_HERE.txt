@@ -1,0 +1,3 @@
+Put your VRoid avatar files (.vrm) in this folder.
+Export them from VRoid Studio: File > Export > Export as VRM (VRM 0.x or VRM 1.0).
+If there are several, pick one in the REFramework menu (Insert) > VRoid Avatar.

@@ -1,0 +1,336 @@
+// Windows test: drives the real D3D12 avatar renderer with a fake "game" frame and saves PNGs.
+// Runs on Windows or under Wine (vkd3d). Usage: render_test.exe <avatar.vrm> <out_prefix>
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../third_party/stb_image_write.h"
+
+#include "../src/core/retarget.hpp"
+#include "../src/core/vrm.hpp"
+#include "../src/plugin/renderer.hpp"
+#include "fake_skeleton.hpp"
+
+using namespace vam;
+
+static UINT W = 640, H = 900; // optional argv[4]: scale divisor for a quick low-resolution run
+
+struct Gfx {
+    ID3D12Device* dev{};
+    ID3D12CommandQueue* queue{};
+    IDXGISwapChain3* sc{};
+    ID3D12CommandAllocator* alloc{};
+    ID3D12GraphicsCommandList* cmd{};
+    ID3D12Fence* fence{};
+    UINT64 fv{0};
+    HANDLE ev{};
+
+    void wait() {
+        queue->Signal(fence, ++fv);
+        if (fence->GetCompletedValue() < fv) {
+            fence->SetEventOnCompletion(fv, ev);
+            WaitForSingleObject(ev, 10000);
+        }
+    }
+    void begin() {
+        alloc->Reset();
+        cmd->Reset(alloc, nullptr);
+    }
+    void submit() {
+        cmd->Close();
+        ID3D12CommandList* l[] = {cmd};
+        queue->ExecuteCommandLists(1, l);
+        wait();
+    }
+};
+
+static D3D12_RESOURCE_BARRIER tr(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+    D3D12_RESOURCE_BARRIER x{};
+    x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    x.Transition.pResource = r;
+    x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    x.Transition.StateBefore = a;
+    x.Transition.StateAfter = b;
+    return x;
+}
+
+static ID3D12Resource* g_target = nullptr; // offscreen stand-in for the game's back buffer
+
+static void clear_backbuffer(Gfx& g, ID3D12DescriptorHeap* rtv_heap) {
+    ID3D12Resource* bb = g_target;
+    bb->AddRef();
+    auto h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    g.dev->CreateRenderTargetView(bb, nullptr, h);
+    g.begin();
+    auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    g.cmd->ResourceBarrier(1, &b0);
+    const float c[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+    g.cmd->ClearRenderTargetView(h, c, 0, nullptr);
+    auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    g.cmd->ResourceBarrier(1, &b1);
+    g.submit();
+    bb->Release();
+}
+
+static bool save_backbuffer(Gfx& g, const std::string& path) {
+    ID3D12Resource* bb = g_target;
+    bb->AddRef();
+    const auto desc = bb->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = total;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = nullptr;
+    g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&rb);
+    g.begin();
+    auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.cmd->ResourceBarrier(1, &b0);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = rb;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = bb;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    g.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    auto b1 = tr(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    g.cmd->ResourceBarrier(1, &b1);
+    g.submit();
+    uint8_t* p = nullptr;
+    rb->Map(0, nullptr, (void**)&p);
+    std::vector<uint8_t> px((size_t)W * H * 4);
+    for (UINT y = 0; y < H; ++y) memcpy(&px[(size_t)y * W * 4], p + fp.Offset + (size_t)y * fp.Footprint.RowPitch, W * 4);
+    rb->Unmap(0, nullptr);
+    rb->Release();
+    bb->Release();
+    for (size_t i = 0; i < px.size(); i += 4) px[i + 3] = 255;
+    return stbi_write_png(path.c_str(), W, H, 4, px.data(), W * 4) != 0;
+}
+
+// Right-handed view looking down -Z, reverse-Z infinite projection (like RE Engine).
+static Mat4 make_proj(float fovy, float aspect, float znear) {
+    Mat4 p{};
+    for (float& v : p.m) v = 0;
+    const float f = 1.0f / std::tan(fovy * 0.5f);
+    p.at(0, 0) = f / aspect;
+    p.at(1, 1) = f;
+    p.at(2, 3) = -1.0f;
+    p.at(3, 2) = znear;
+    return p;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::printf("usage: render_test <avatar.vrm> <out_prefix>\n");
+        return 2;
+    }
+    const std::string out = argv[2];
+    if (argc > 4) {
+        const int d = std::max(1, std::atoi(argv[4]));
+        W /= d;
+        H /= d;
+    }
+    const DWORD t0 = GetTickCount();
+    auto stamp = [&](const char* what) {
+        std::printf("[%6.1fs] %s\n", (GetTickCount() - t0) / 1000.0, what);
+        std::fflush(stdout);
+    };
+
+    WNDCLASSA wc{};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "vam_test";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowA("vam_test", "vam_test", WS_OVERLAPPEDWINDOW, 0, 0, W, H, nullptr, nullptr, wc.hInstance, nullptr);
+
+    Gfx g;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&g.dev))) {
+        std::printf("FAIL: D3D12CreateDevice\n");
+        return 1;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    g.dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&g.queue);
+    IDXGIFactory4* fac = nullptr;
+    CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&fac);
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    sd.Width = W;
+    sd.Height = H;
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain1* sc1 = nullptr;
+    if (FAILED(fac->CreateSwapChainForHwnd(g.queue, hwnd, &sd, nullptr, nullptr, &sc1))) {
+        std::printf("FAIL: CreateSwapChainForHwnd\n");
+        return 1;
+    }
+    sc1->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&g.sc);
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&g.alloc);
+    g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&g.cmd);
+    g.cmd->Close();
+    g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g.fence);
+    g.ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+
+    ID3D12DescriptorHeap* rtv_heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = 1;
+    g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&rtv_heap);
+    ID3D12DescriptorHeap* dsv_heap = nullptr;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&dsv_heap);
+
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = W;
+        rd.Height = H;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  __uuidof(ID3D12Resource), (void**)&g_target))) {
+            std::printf("FAIL: target\n");
+            return 1;
+        }
+    }
+
+    if (argc > 3 && std::string(argv[3]) == "clearonly") { // readback self-check without the avatar renderer
+        clear_backbuffer(g, rtv_heap);
+        const bool ok = save_backbuffer(g, out + "_clear.png");
+        std::printf("clearonly %s\n", ok ? "saved" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
+    // ---- avatar ----
+    VrmModel model;
+    try {
+        model = load_vrm_file(argv[1]);
+    } catch (const std::exception& e) {
+        std::printf("FAIL: load %s\n", e.what());
+        return 1;
+    }
+    FakeSkeleton fk;
+    Retargeter rt;
+    std::string err;
+    std::vector<std::string> notes;
+    if (!rt.setup(model, fk.joints, auto_map_skeleton(fk.joints), err, notes)) {
+        std::printf("FAIL: setup %s\n", err.c_str());
+        return 1;
+    }
+
+    AvatarRenderer r;
+    if (!r.ensure_device(g.dev, g.queue, g.sc)) {
+        std::printf("FAIL: ensure_device: %s\n", r.status().c_str());
+        return 1;
+    }
+    if (!r.set_model(model, err)) {
+        std::printf("FAIL: set_model: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("renderer: %s\n", r.status().c_str());
+    stamp("model uploaded");
+
+    // ---- fake game frame ----
+    const Vec3 root_pos{0, 0, 0};
+    const Quat root_rot = Quat::axis_angle({0, 1, 0}, 0.35f);
+    auto pose = fk.rest_pose(root_pos, root_rot);
+    fk.rotate_subtree(pose, fk.idx["L_UpperArm"], Quat::axis_angle({0, 0, 1}, 1.2f));
+    fk.rotate_subtree(pose, fk.idx["R_Forearm"], Quat::axis_angle({1, 0, 0}, -1.3f));
+    fk.rotate_subtree(pose, fk.idx["L_Thigh"], Quat::axis_angle({1, 0, 0}, -0.9f));
+    std::vector<Mat4> pal;
+    RetargetSettings rs;
+    for (int i = 0; i < 100; ++i) rt.update(pose, rs, pal);
+
+    const float znear = 0.1f;
+    Mat4 cam_world = Mat4::translation({0, 0.95f, 3.0f});
+    Mat4 view = cam_world.inverse();
+    Mat4 proj = make_proj(0.75f, (float)W / H, znear);
+
+    // scene depth: a "wall" covering the lower left quadrant at 2.4 m from the camera (in front of the avatar)
+    ID3D12Resource* scene_depth = nullptr;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = W;
+        rd.Height = H;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R32_TYPELESS;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = DXGI_FORMAT_D32_FLOAT;
+        g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, __uuidof(ID3D12Resource),
+                                       (void**)&scene_depth);
+        D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        auto dh = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+        g.dev->CreateDepthStencilView(scene_depth, &dd, dh);
+        g.begin();
+        g.cmd->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+        D3D12_RECT rect{0, (LONG)(H * 0.55f), (LONG)(W / 2), (LONG)H};
+        g.cmd->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, znear / 2.4f, 0, 1, &rect);
+        auto b = tr(scene_depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        g.cmd->ResourceBarrier(1, &b);
+        g.submit();
+    }
+
+    FrameData f;
+    f.draw = true;
+    f.view_proj = proj * view;
+    f.camera_pos = cam_world.get_translation();
+    f.reverse_z = true;
+    f.palette = pal;
+    f.light_dir = normalize(Vec3{-0.3f, 0.8f, 0.55f});
+
+    int fails = 0;
+    // 1) without occlusion
+    clear_backbuffer(g, rtv_heap);
+    f.occlusion = false;
+    f.scene_depth = nullptr;
+    r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+    g.wait();
+    stamp("rendered");
+    if (!save_backbuffer(g, out + "_render.png")) ++fails;
+    std::printf("saved %s_render.png\n", out.c_str());
+    std::fflush(stdout);
+
+    // 2) with the fake wall occluding the lower left
+    clear_backbuffer(g, rtv_heap);
+    f.occlusion = true;
+    f.scene_depth = scene_depth;
+    r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+    g.wait();
+    if (!save_backbuffer(g, out + "_occluded.png")) ++fails;
+    std::printf("saved %s_occluded.png\n", out.c_str());
+    std::fflush(stdout);
+
+    std::printf("renderer status: %s\n", r.status().c_str());
+    std::printf(fails ? "FAIL\n" : "done\n");
+    r.clear_model();
+    return fails;
+}

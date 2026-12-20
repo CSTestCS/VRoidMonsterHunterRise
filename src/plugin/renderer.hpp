@@ -1,0 +1,64 @@
+// Draws a skinned VRM avatar into the game's back buffer with D3D12 (MToon-style toon shading).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../core/math.hpp"
+#include "../core/vrm.hpp"
+
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct IDXGISwapChain3;
+struct ID3D12Resource;
+
+namespace vam {
+
+struct FrameData {
+    bool draw{false};
+    Mat4 view_proj{};
+    Vec3 camera_pos{};
+    bool reverse_z{true};
+    std::vector<Mat4> palette;
+    ID3D12Resource* scene_depth{nullptr}; // may be null (no occlusion)
+    bool occlusion{true};
+    float brightness{1.0f};
+    float ambient{0.25f};
+    float shade_strength{1.0f};
+    Vec3 light_dir{0.3f, 0.8f, 0.5f}; // towards the light, world space
+    bool flip_winding{false};
+    float depth_bias{0.0005f};
+};
+
+class AvatarRenderer {
+public:
+    AvatarRenderer();
+    ~AvatarRenderer();
+
+    // Must be called from the present callback with the game's device objects.
+    bool ensure_device(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain3* swapchain);
+
+    // Uploads a model (call from the present thread). Replaces the previous one.
+    bool set_model(const VrmModel& model, std::string& error);
+    void clear_model();
+    bool has_model() const;
+
+    void render(const FrameData& frame);
+    // Renders into any RGBA render target that is in `target_state` (a D3D12_RESOURCE_STATES value) before and after.
+    void render_to(const FrameData& frame, ID3D12Resource* target, int target_state);
+
+    // Release everything that references swapchain buffers (device reset / resize).
+    void on_device_reset();
+
+    const std::string& status() const;
+    uint32_t backbuffer_width() const;
+    uint32_t backbuffer_height() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m;
+};
+
+} // namespace vam
