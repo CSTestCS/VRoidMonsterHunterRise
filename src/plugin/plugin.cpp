@@ -31,7 +31,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.2.3";
+constexpr const char* kVersion = "1.3.0";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -47,6 +47,8 @@ struct Settings {
     bool occlusion{true};
     bool hide_hunter{true};
     bool hide_hunter_shadow{false};
+    bool show_weapons{true};
+    bool ui_over_avatar{true};
     std::vector<std::string> keep_visible{"wp", "weapon", "insect", "bottle", "kinsect", "shell"};
     bool fingers{true};
     bool match_rest_pose{true};
@@ -76,6 +78,8 @@ struct Settings {
         occlusion = j.value("occlusion", occlusion);
         hide_hunter = j.value("hide_hunter", hide_hunter);
         hide_hunter_shadow = j.value("hide_hunter_shadow", hide_hunter_shadow);
+        show_weapons = j.value("show_weapons", show_weapons);
+        ui_over_avatar = j.value("ui_over_avatar", ui_over_avatar);
         if (j.contains("keep_visible") && j["keep_visible"].is_array()) {
             keep_visible.clear();
             for (const auto& k : j["keep_visible"]) {
@@ -113,6 +117,8 @@ struct Settings {
                     {"occlusion", occlusion},
                     {"hide_hunter", hide_hunter},
                     {"hide_hunter_shadow", hide_hunter_shadow},
+                    {"show_weapons", show_weapons},
+                    {"ui_over_avatar", ui_over_avatar},
                     {"keep_visible", keep_visible},
                     {"fingers", fingers},
                     {"match_rest_pose", match_rest_pose},
@@ -259,8 +265,16 @@ struct State {
     std::string renderer_status;
     std::string check_status;
     int empty_probes{0};
+    std::string ui_status;
+    ID3D12Resource* ui_rejected{nullptr};
+    SceneOutputFinder scene_out;
     int cam_choice{0};
     bool cam_locked{false};
+    int cam_alt{-1};
+    int cam_alt_frames{0};
+    bool hunter_on_screen{false};
+    int settle_frames{0};
+    uint64_t settle_skeleton_id{0};
     int cam_miss{0};
     int cam_debug_tick{0};
     json cam_debug;
@@ -387,6 +401,7 @@ void write_status() {
         std::lock_guard lk{g->mtx};
         s["renderer"] = g->renderer_status;
         s["avatar_check"] = g->check_status;
+        s["ui_layering"] = g->ui_status + " [" + g->scene_out.status() + "]";
         s["gpu_error"] = g->gpu_error;
     }
     s["gpu_ready"] = g->gpu_ready_id.load() != 0 && g->gpu_ready_id.load() == g->avatar.id;
@@ -519,13 +534,17 @@ std::vector<CamCandidate> camera_candidates(const CameraSnapshot& c, float aspec
     const char* vn[4] = {"view", "view^T", "view^-1", "(view^T)^-1"};
     for (int v = 0; v < 4; ++v)
         for (int p = 0; p < 2; ++p) out.push_back({std::string{pn[p]} + " * " + vn[v], vs[v], ps[p]});
-    if (c.have_transform && c.fov > 0) {
+    if (c.have_transform) {
         const Mat4 view = Mat4::trs(c.tr_pos, c.tr_rot, {1, 1, 1}).inverse();
-        const float n = c.near_clip > 0 ? c.near_clip : 0.1f;
-        const float fov = c.fov * 3.14159265f / 180.0f;
-        out.push_back({"camera transform, vertical FOV", view, reverse_infinite_proj(fov, aspect, n)});
-        const float vfov = 2.0f * std::atan(std::tan(fov * 0.5f) / std::max(aspect, 0.1f));
-        out.push_back({"camera transform, horizontal FOV", view, reverse_infinite_proj(vfov, aspect, n)});
+        out.push_back({"proj * camera transform", view, c.proj});
+        if (c.fov > 0) {
+            // MH Rise's FOV is horizontal
+            const float n = c.near_clip > 0 ? c.near_clip : 0.1f;
+            const float fov = c.fov * 3.14159265f / 180.0f;
+            const float vfov = 2.0f * std::atan(std::tan(fov * 0.5f) / std::max(aspect, 0.1f));
+            out.push_back({"camera transform, horizontal FOV", view, reverse_infinite_proj(vfov, aspect, n)});
+            out.push_back({"camera transform, vertical FOV", view, reverse_infinite_proj(fov, aspect, n)});
+        }
     }
     return out;
 }
@@ -564,6 +583,7 @@ void push_frame(FrameData&& fd) {
     const size_t keep = (size_t)g->settings.latency_frames + 1;
     while (g->frames.size() > keep) {
         if (g->frames.front().scene_depth) g->frames.front().scene_depth->Release();
+        if (g->frames.front().scene_output) g->frames.front().scene_output->Release();
         g->frames.pop_front();
     }
 }
@@ -713,18 +733,29 @@ void on_begin_rendering() {
                 const int j = map[(size_t)b];
                 if (j >= 0 && (size_t)j < pose.pos.size()) pts.push_back(pose.pos[j]);
             }
-            const int cur = std::clamp(st.cam_choice, 0, (int)cands.size() - 1);
-            const bool cur_ok = on_screen(cands[cur].proj * cands[cur].view, pts);
-            st.cam_miss = cur_ok ? 0 : st.cam_miss + 1;
-            if (!st.cam_locked || st.cam_miss > 45) {
-                for (int i = 0; i < (int)cands.size(); ++i) {
-                    if (on_screen(cands[i].proj * cands[i].view, pts)) {
-                        if (i != st.cam_choice || !st.cam_locked) re::log_info("Camera: using %s", cands[i].name.c_str());
-                        st.cam_choice = i;
+            // The game's own matrices ("proj * view") win whenever they show the hunter. Another reading is only
+            // used after it alone has shown the hunter for 2 seconds. When nothing shows the hunter (loading
+            // screens, cutscene cameras) the choice is kept and the avatar is not drawn.
+            int first_ok = -1;
+            for (int i = 0; i < (int)cands.size() && first_ok < 0; ++i)
+                if (on_screen(cands[i].proj * cands[i].view, pts)) first_ok = i;
+            st.hunter_on_screen = first_ok >= 0;
+            if (first_ok == 0) {
+                if (st.cam_choice != 0) re::log_info("Camera: using %s", cands[0].name.c_str());
+                st.cam_choice = 0;
+                st.cam_locked = true;
+                st.cam_alt_frames = 0;
+            } else if (first_ok > 0 && first_ok != st.cam_choice) {
+                if (first_ok == st.cam_alt) {
+                    if (++st.cam_alt_frames >= 120) {
+                        re::log_info("Camera: using %s", cands[first_ok].name.c_str());
+                        st.cam_choice = first_ok;
                         st.cam_locked = true;
-                        st.cam_miss = 0;
-                        break;
+                        st.cam_alt_frames = 0;
                     }
+                } else {
+                    st.cam_alt = first_ok;
+                    st.cam_alt_frames = 0;
                 }
             }
             const auto& use = cands[std::clamp(st.cam_choice, 0, (int)cands.size() - 1)];
@@ -769,12 +800,21 @@ void on_begin_rendering() {
             }
         }
 
-        if (st.settings.occlusion) st.depth.update(st.bb_w.load(), st.bb_h.load());
+        if (st.settings.occlusion || st.settings.ui_over_avatar) st.depth.update(st.bb_w.load(), st.bb_h.load());
+        if (st.settings.ui_over_avatar) {
+            ID3D12Resource* rejected = nullptr;
+            {
+                std::lock_guard lk{st.mtx};
+                rejected = st.ui_rejected;
+            }
+            st.scene_out.update(st.depth.layer(), st.bb_w.load(), st.bb_h.load(), rejected);
+        }
 
         // Only hide the hunter once the avatar can actually be drawn.
         if (gpu_ready && st.settings.hide_hunter) {
             st.hider.set_keep_patterns(st.settings.keep_visible);
             st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
+            st.hider.set_show_weapons(st.settings.show_weapons);
             st.hider.apply(st.hunter.game_object(), pose.root_pos);
             st.hidden_applied = true;
         } else {
@@ -811,12 +851,21 @@ void on_begin_rendering() {
         }
 
         FrameData fd;
-        fd.draw = gpu_ready;
+        // After a load (new skeleton / player object) wait a moment before drawing, and never draw while the
+        // hunter is not on screen with the chosen camera (loading screens).
+        if (st.settle_skeleton_id != st.hunter.skeleton_id()) {
+            st.settle_skeleton_id = st.hunter.skeleton_id();
+            st.settle_frames = 30;
+        }
+        const bool settled = st.settle_frames <= 0 || --st.settle_frames <= 0;
+        fd.draw = gpu_ready && settled && st.hunter_on_screen;
         fd.view_proj = cam_proj * cam_view;
         fd.camera_pos = cam_view.inverse().get_translation();
         fd.reverse_z = is_reverse_z(cam_proj);
         fd.palette = st.palette;
         fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
+        fd.ui_mask = st.settings.ui_over_avatar;
+        fd.scene_output = st.settings.ui_over_avatar ? st.scene_out.resource() : nullptr;
         fd.occlusion = st.settings.occlusion;
         fd.brightness = st.settings.brightness;
         fd.ambient = st.settings.ambient;
@@ -853,6 +902,7 @@ void on_begin_rendering() {
             fd.env_saturation = st.settings.light_saturation;
         }
         if (fd.scene_depth) fd.scene_depth->AddRef(); // owned by the queued frame
+        if (fd.scene_output) fd.scene_output->AddRef();
         push_frame(std::move(fd));
     } catch (const std::exception& e) {
         re::log_error("frame update failed: %s", e.what());
@@ -889,6 +939,8 @@ void on_present() {
         st.renderer_status = st.renderer.status();
         st.check_status = st.renderer.check_status();
         st.empty_probes = st.renderer.empty_probes();
+        st.ui_status = st.renderer.ui_status();
+        st.ui_rejected = st.renderer.ui_rejected();
         if (st.gpu_wanted && st.gpu_wanted_id != st.gpu_uploaded_id) {
             upload = st.gpu_wanted;
             upload_id = st.gpu_wanted_id;
@@ -896,11 +948,13 @@ void on_present() {
         if (!st.frames.empty()) {
             frame = st.frames.front();
             if (frame.scene_depth) frame.scene_depth->AddRef();
+            if (frame.scene_output) frame.scene_output->AddRef();
             have_frame = true;
         }
     }
     if (!ok) {
         if (frame.scene_depth) frame.scene_depth->Release();
+        if (frame.scene_output) frame.scene_output->Release();
         return;
     }
 
@@ -921,6 +975,7 @@ void on_present() {
         st.bb_h = st.renderer.backbuffer_height();
     }
     if (frame.scene_depth) frame.scene_depth->Release();
+    if (frame.scene_output) frame.scene_output->Release();
 }
 
 void on_device_reset() {

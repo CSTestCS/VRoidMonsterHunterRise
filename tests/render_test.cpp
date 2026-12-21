@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,48 @@ static double mean_changed_luma(Gfx& g, const float* clear) {
     rb->Unmap(0, nullptr);
     rb->Release();
     return count ? sum / (double)count : 0.0;
+}
+
+// The target's pixels, tightly packed RGBA8.
+static std::vector<uint8_t> read_target(Gfx& g) {
+    ID3D12Resource* bb = g_target;
+    const auto desc = bb->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = total;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = nullptr;
+    g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&rb);
+    g.begin();
+    auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.cmd->ResourceBarrier(1, &b0);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = rb;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = bb;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    g.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    auto b1 = tr(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    g.cmd->ResourceBarrier(1, &b1);
+    g.submit();
+    uint8_t* p = nullptr;
+    rb->Map(0, nullptr, (void**)&p);
+    std::vector<uint8_t> out((size_t)W * H * 4);
+    for (UINT y = 0; y < H; ++y) std::memcpy(&out[(size_t)y * W * 4], p + fp.Offset + (size_t)y * fp.Footprint.RowPitch, (size_t)W * 4);
+    rb->Unmap(0, nullptr);
+    rb->Release();
+    return out;
 }
 
 // Right-handed view looking down -Z, reverse-Z infinite projection (like RE Engine).
@@ -471,6 +514,116 @@ int main(int argc, char** argv) {
             std::printf("FAIL: avatar not drawn\n");
             ++fails;
         }
+    }
+
+    // 5) UI layering: a white "UI" box drawn over the avatar's middle must stay in front of it. The game's image
+    //    before the UI is a separate, slightly smaller texture (render scale 98%) without the box.
+    {
+        f.scene_depth = nullptr;
+        f.occlusion = false;
+        f.game_light = false;
+        const float bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+        const float white[4] = {1, 1, 1, 1};
+        const UINT ow = (UINT)(W * 0.98f), oh = (UINT)(H * 0.98f);
+        ID3D12DescriptorHeap* heap2 = nullptr;
+        D3D12_DESCRIPTOR_HEAP_DESC hd2{};
+        hd2.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd2.NumDescriptors = 1;
+        g.dev->CreateDescriptorHeap(&hd2, __uuidof(ID3D12DescriptorHeap), (void**)&heap2);
+        auto make_preui = [&](const float* color) {
+            ID3D12Resource* res = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = ow;
+            rd.Height = oh;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource),
+                                           (void**)&res);
+            D3D12_RENDER_TARGET_VIEW_DESC rv{};
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; // store the same bytes as the back buffer clear
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            g.dev->CreateRenderTargetView(res, &rv, heap2->GetCPUDescriptorHandleForHeapStart());
+            g.begin();
+            g.cmd->ClearRenderTargetView(heap2->GetCPUDescriptorHandleForHeapStart(), color, 0, nullptr);
+            auto b = tr(res, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            g.cmd->ResourceBarrier(1, &b);
+            g.submit();
+            return res;
+        };
+        ID3D12Resource* preui = make_preui(bg);
+        const D3D12_RECT box{(LONG)(W * 0.30f), (LONG)(H * 0.30f), (LONG)(W * 0.70f), (LONG)(H * 0.42f)};
+        auto game_frame = [&]() {
+            clear_backbuffer(g, rtv_heap, bg);
+            auto h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            g.dev->CreateRenderTargetView(g_target, nullptr, h);
+            g.begin();
+            auto b0 = tr(g_target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            g.cmd->ResourceBarrier(1, &b0);
+            g.cmd->ClearRenderTargetView(h, white, 1, &box);
+            auto b1 = tr(g_target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+            g.cmd->ResourceBarrier(1, &b1);
+            g.submit();
+        };
+        auto non_white_in_box = [&]() {
+            const auto px = read_target(g);
+            long n = 0;
+            for (LONG y = box.top; y < box.bottom; ++y)
+                for (LONG x = box.left; x < box.right; ++x) {
+                    const uint8_t* q = &px[((size_t)y * W + x) * 4];
+                    if (q[0] < 250 || q[1] < 250 || q[2] < 250) ++n;
+                }
+            return n;
+        };
+        // without UI layering the avatar covers part of the box
+        f.ui_mask = false;
+        f.scene_output = nullptr;
+        game_frame();
+        r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+        g.wait();
+        const long covered_before = non_white_in_box();
+        // with UI layering the box stays white
+        f.ui_mask = true;
+        f.scene_output = preui;
+        long covered_after = 0;
+        for (int i = 0; i < 40; ++i) {
+            game_frame();
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+        }
+        covered_after = non_white_in_box();
+        const double l = mean_changed_luma(g, bg);
+        if (!save_backbuffer(g, out + "_ui.png")) ++fails;
+        std::printf("UI layering: avatar pixels over the UI box %ld before, %ld after (%s); avatar still drawn (luma %.1f)\n", covered_before,
+                    covered_after, r.ui_status().c_str(), l);
+        if (covered_before < 200 || covered_after > covered_before / 50 || r.ui_status().rfind("on", 0) != 0) {
+            std::printf("FAIL: UI not kept in front of the avatar\n");
+            ++fails;
+        }
+        // a "pre-UI image" that does not match the screen must be rejected, and the avatar drawn normally
+        const float black[4] = {0, 0, 0, 1};
+        ID3D12Resource* wrong = make_preui(black);
+        f.scene_output = wrong;
+        for (int i = 0; i < 15 * 8; ++i) {
+            game_frame();
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+        }
+        g.wait();
+        game_frame();
+        r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+        g.wait();
+        const long covered_wrong = non_white_in_box();
+        std::printf("mismatched pre-UI image: %s; avatar pixels over the box %ld\n", r.ui_status().c_str(), covered_wrong);
+        if (r.ui_status().find("did not match") == std::string::npos || r.ui_rejected() != wrong || covered_wrong < covered_before / 2) {
+            std::printf("FAIL: mismatched pre-UI image not rejected\n");
+            ++fails;
+        }
+        f.scene_output = nullptr;
     }
 
     std::printf("renderer status: %s\n", r.status().c_str());

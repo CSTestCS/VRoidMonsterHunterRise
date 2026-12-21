@@ -64,6 +64,11 @@ Also useful:
 * Avatar not visible, hunter still visible -> check the status for an error; make sure the game is in DX12 mode.
 * Avatar looks inside-out   -> Troubleshooting > "Flip triangle winding".
 * Avatar is hidden by everything / never hidden by walls -> toggle "Hidden behind scenery".
+* HUD / name tags drawn behind the avatar -> "Game UI in front of the avatar" (Display) must be on;
+  the menu line "UI in front" says whether it works. With HDR output it is not available.
+* Weapon hidden together with the hunter -> Hunter > "Show the hunter's weapon".
+* Avatar the wrong size or floating after loading into a quest -> make sure Size is 1.0 and
+  Height offset 0; the avatar follows the game's camera automatically since v1.3.0.
 * Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay".
 * A limb bends the wrong way -> open hunter_skeleton.txt and correct the bone in bone_map.json
   (same folder), e.g.  { "leftLowerArm": "L_Arm_02" }, then press "Reload avatar".

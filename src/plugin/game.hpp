@@ -73,6 +73,11 @@ class MeshHider {
 public:
     void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) { m_keep = lowercase_substrings; }
     void set_hide_shadows(bool v) { m_hide_shadows = v; }
+    // Keep meshes that are not skinned to the hunter's body (weapons, kinsect, bottles...) visible.
+    void set_show_weapons(bool v) {
+        if (v != m_show_weapons) m_frames_since_scan = 100000; // rescan now
+        m_show_weapons = v;
+    }
 
     // Called every frame while the avatar is shown. Rescans periodically: the player's hierarchy plus any mesh in the
     // scene that sits on the player and is skinned to a full skeleton (body parts that are not children of the player).
@@ -98,6 +103,7 @@ private:
     std::vector<Entry> m_entries;
     std::vector<void*> m_scene_gos;
     std::vector<std::pair<std::string, bool>> m_scan_names;
+    std::vector<std::string> m_scan_kinds;
     std::vector<std::string> m_keep;
     void* m_scanned_for{nullptr};
     int m_frames_since_scan{0};
@@ -106,6 +112,7 @@ private:
     bool m_reapply_every_frame{false};
     int m_reshown{0};
     bool m_hide_shadows{false};
+    bool m_show_weapons{true};
     int m_mode{-1}; // 0 = set_DrawDefault, 1 = set_Enabled
     std::string m_method_name;
 };
@@ -119,6 +126,8 @@ public:
     void update(uint32_t backbuffer_w, uint32_t backbuffer_h);
     ID3D12Resource* resource() const { return m_resource; }
     const std::string& status() const { return m_status; }
+    // the main scene render layer the depth was found on
+    void* layer() const { return m_layer; }
 
 private:
     ID3D12Resource* find(uint32_t bw, uint32_t bh);
@@ -126,6 +135,22 @@ private:
     void* m_layer{nullptr};
     void* m_texture{nullptr};
     int m_cooldown{0};
+    std::string m_status{"not searched yet"};
+};
+
+// Finds the game's finished scene image from before the UI is drawn (the scene layer's output target), so the UI can
+// be kept in front of the avatar. Candidates the renderer found not to match the screen are skipped.
+class SceneOutputFinder {
+public:
+    void update(void* scene_layer, uint32_t backbuffer_w, uint32_t backbuffer_h, ID3D12Resource* rejected);
+    ID3D12Resource* resource() const { return m_resource; }
+    const std::string& status() const { return m_status; }
+
+private:
+    ID3D12Resource* m_resource{nullptr};
+    void* m_layer{nullptr};
+    int m_cooldown{0};
+    std::vector<ID3D12Resource*> m_rejected; // compared only
     std::string m_status{"not searched yet"};
 };
 

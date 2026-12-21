@@ -13,6 +13,7 @@ local frame = 0
 local defaults = {
     enabled = true, avatar = "", scale = 1.0, height_offset = 0.0, brightness = 1.0, ambient = 0.25,
     shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
+    show_weapons = true, ui_over_avatar = true,
     match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
     toggle_key = "F7",
     game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
@@ -108,6 +109,7 @@ re.on_draw_ui(function()
         slider("Ambient light", "ambient", 0.0, 1.0)
         slider("Toon shadow strength", "shade_strength", 0.0, 1.0)
         checkbox("Hidden behind scenery", "occlusion", "Uses the game's depth buffer so walls and monsters can cover the avatar")
+        checkbox("Game UI in front of the avatar", "ui_over_avatar", "Keeps the HUD, name tags and menus drawn over the avatar")
         imgui.tree_pop()
     end
 
@@ -124,6 +126,7 @@ re.on_draw_ui(function()
     if imgui.tree_node("Hunter") then
         checkbox("Hide the hunter's own model", "hide_hunter")
         checkbox("Also hide the hunter's shadow", "hide_hunter_shadow", "By default the hunter's shadow stays so the avatar has a shadow")
+        checkbox("Show the hunter's weapon", "show_weapons", "Keeps the weapon (and other parts not worn on the body) visible so the avatar holds it")
         local meshes = status.hunter_meshes or {}
         if #meshes > 0 and imgui.tree_node("Hunter parts (" .. #meshes .. ")") then
             for _, m in ipairs(meshes) do
@@ -159,6 +162,7 @@ re.on_draw_ui(function()
     imgui.text("  Hunter: " .. (status.hunter_found and (tostring(status.hunter_joints) .. " bones") or "not found"))
     if status.hunter_search then imgui.text("  Hunter search: " .. tostring(status.hunter_search)) end
     if status.avatar_check and status.avatar_check ~= "" then imgui.text("  Avatar on screen: " .. tostring(status.avatar_check)) end
+    if status.ui_layering and status.ui_layering ~= "" then imgui.text("  UI in front: " .. tostring(status.ui_layering)) end
     if status.bone_matching and status.bone_matching ~= "" then imgui.text("  Bones matched by: " .. tostring(status.bone_matching)) end
     if status.hidden_meshes then
         imgui.text("  Hunter parts hidden: " .. tostring(status.hidden_meshes) ..

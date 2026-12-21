@@ -23,6 +23,10 @@ struct FrameData {
     bool reverse_z{true};
     std::vector<Mat4> palette;
     ID3D12Resource* scene_depth{nullptr}; // may be null (no occlusion)
+    // The game's image before its UI is drawn (may be null). Where the finished frame differs from it, there is UI,
+    // and the avatar is not drawn there so the UI stays in front.
+    ID3D12Resource* scene_output{nullptr};
+    bool ui_mask{true};
     bool occlusion{true};
     float brightness{1.0f};
     float ambient{0.25f};
@@ -65,6 +69,9 @@ public:
     uint64_t visible_pixels() const;
     // Consecutive self-checks in which the avatar covered no pixels at all (off screen / wrong camera).
     int empty_probes() const;
+    // UI layering state, and the pre-UI image that was found not to match the screen (to try another one)
+    std::string ui_status() const;
+    ID3D12Resource* ui_rejected() const;
     uint32_t backbuffer_width() const;
     uint32_t backbuffer_height() const;
 

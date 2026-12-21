@@ -38,6 +38,7 @@ cbuffer Frame : register(b0) {
     float4 g_sun;            // rgb: game sun color (luminance 1), w: 1 = light from the game
     float4 g_env;            // x: exposure, y: color saturation kept, z: env texel size u, w: env texel size v
     float4 g_depth_mode;     // x: 1 = compare 1 - z with the game's depth (the game's buffer uses the other depth direction)
+                             // y: UI mask colour threshold
 };
 
 cbuffer Material : register(b1) {
@@ -140,6 +141,31 @@ float4 ps_env(FSOut i) : SV_Target {
         }
     }
     return float4(sum / 36.0, 1.0);
+}
+
+// ---- UI mask: where the finished frame differs from the game's image before the UI was drawn, there is UI.
+// g_base = copy of the finished frame, g_shade = the game's image before the UI (may be lower resolution).
+// A pixel counts as UI when it is outside the colour range of the 3x3 neighbourhood of the pre-UI image (so
+// upscaling and sharpening do not count). Writes stencil 1 there; the avatar is not drawn on those pixels.
+float4 ps_uimask(FSOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float3 b = g_base.Load(int3(p, 0)).rgb;
+    uint ow, oh;
+    g_shade.GetDimensions(ow, oh);
+    int2 c = int2(i.uv * float2(ow, oh));
+    float3 mn = 10.0;
+    float3 mx = -10.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            int2 q = clamp(c + int2(x, y), int2(0, 0), int2((int)ow - 1, (int)oh - 1));
+            float3 o = g_shade.Load(int3(q, 0)).rgb;
+            mn = min(mn, o);
+            mx = max(mx, o);
+        }
+    }
+    float3 d = max(mn - b, b - mx);
+    if (max(d.x, max(d.y, d.z)) < g_depth_mode.y) discard;
+    return float4(0, 0, 0, 0);
 }
 
 // Light arriving at a screen position, estimated from the game's own image around it.
@@ -275,6 +301,24 @@ DXGI_FORMAT rtv_format_for(DXGI_FORMAT f) {
     }
 }
 
+// Plain UNORM view of an 8/10-bit colour format (values as stored, no sRGB decode); UNKNOWN if not such a format.
+DXGI_FORMAT unorm_view_for(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 bool is_srgb_format(DXGI_FORMAT f) {
     return f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 }
@@ -355,6 +399,16 @@ struct AvatarRenderer::Impl {
     ID3DBlob* fs_vs_blob{};
     ID3DBlob* env_ps_blob{};
     ID3D12PipelineState* env_pso{};
+    ID3DBlob* mask_ps_blob{};
+    ID3D12PipelineState* mask_pso{};
+    bool mask_pso_failed{false};
+
+    // UI layering: the game's image before its UI, and the verdict on it
+    uint32_t ui_slot{0};                 // 5-slot table: frame copy, pre-UI image, white, dummy depth, white
+    ID3D12Resource* bound_ui_source{};
+    ID3D12Resource* ui_rejected{};       // not AddRef'd: only compared
+    std::vector<double> ui_samples;
+    std::string ui_status{"not measured yet"};
 
     // game light: copy of the game's frame and the small light map made from it
     ID3D12Resource* scene_copy{};   // same format/size as the back buffer, rests in COPY_DEST
@@ -384,6 +438,7 @@ struct AvatarRenderer::Impl {
     int depth_mode{0}; // 0 natural, 1 flipped direction, 2 off (unusable)
     ID3D12Resource* probed_depth{};
     uint64_t last_pixels{0};
+    bool ui_probe_pending[kFrames]{};
     int empty_probes{0};
     std::string check_status{"not measured yet"};
 
@@ -516,6 +571,9 @@ struct AvatarRenderer::Impl {
         safe_release(fs_vs_blob);
         safe_release(env_ps_blob);
         safe_release(env_pso);
+        safe_release(mask_ps_blob);
+        safe_release(mask_pso);
+        mask_pso_failed = false;
         for (auto& f : frames) safe_release(f.alloc);
         safe_release(cmd);
         safe_release(fence);
@@ -528,6 +586,7 @@ struct AvatarRenderer::Impl {
         for (auto& t : bone_tex) safe_release(t);
         safe_release(query_heap);
         safe_release(query_readback);
+        safe_release(bound_ui_source);
         for (auto& f : frames) f.probes = 0;
         safe_release(rtv_heap);
         safe_release(dsv_heap);
@@ -577,6 +636,13 @@ struct AvatarRenderer::Impl {
             return false;
         }
         safe_release(err);
+        if (FAILED(compile(kShader, std::strlen(kShader), "vroid_avatar.hlsl", nullptr, nullptr, "ps_uimask", "ps_5_0",
+                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mask_ps_blob, &err))) {
+            // not fatal: the UI simply stays behind the avatar
+            ui_status = std::string{"off (UI mask shader: "} + (err ? (const char*)err->GetBufferPointer() : "?") + ")";
+            mask_ps_blob = nullptr;
+        }
+        safe_release(err);
         return true;
     }
 
@@ -611,6 +677,85 @@ struct AvatarRenderer::Impl {
         return env_pso;
     }
 
+    ID3D12PipelineState* get_mask_pso() {
+        if (mask_pso || mask_pso_failed || !mask_ps_blob) return mask_pso;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root_sig;
+        d.VS = {fs_vs_blob->GetBufferPointer(), fs_vs_blob->GetBufferSize()};
+        d.PS = {mask_ps_blob->GetBufferPointer(), mask_ps_blob->GetBufferSize()};
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = rtv_format;
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        d.SampleDesc.Count = 1;
+        d.SampleMask = 0xFFFFFFFF;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        auto& bt = d.BlendState.RenderTarget[0];
+        bt.RenderTargetWriteMask = 0;
+        bt.SrcBlend = D3D12_BLEND_ONE;
+        bt.DestBlend = D3D12_BLEND_ZERO;
+        bt.BlendOp = D3D12_BLEND_OP_ADD;
+        bt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        bt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        bt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        bt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        auto& ds = d.DepthStencilState;
+        ds.DepthEnable = FALSE;
+        ds.StencilEnable = TRUE;
+        ds.StencilReadMask = 1;
+        ds.StencilWriteMask = 1;
+        ds.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS};
+        ds.BackFace = ds.FrontFace;
+        if (FAILED(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&mask_pso))) {
+            mask_pso = nullptr;
+            mask_pso_failed = true;
+            ui_status = "off (UI mask pipeline creation failed)";
+        }
+        return mask_pso;
+    }
+
+    void write_ui_descriptors() {
+        if (!srv_heap || !white || !dummy_depth || ui_slot == 0) return;
+        const DXGI_FORMAT cf = scene_copy ? unorm_view_for(scene_copy->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
+        write_srv((int)ui_slot + 0, (scene_copy && cf != DXGI_FORMAT_UNKNOWN) ? scene_copy : white, cf);
+        const DXGI_FORMAT uf = bound_ui_source ? unorm_view_for(bound_ui_source->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
+        write_srv((int)ui_slot + 1, (bound_ui_source && uf != DXGI_FORMAT_UNKNOWN) ? bound_ui_source : white, uf);
+        write_srv((int)ui_slot + 2, white);
+        write_srv((int)ui_slot + 3, dummy_depth, DXGI_FORMAT_R32_FLOAT);
+        write_srv((int)ui_slot + 4, white);
+    }
+
+    void bind_ui_source(ID3D12Resource* src) {
+        if (src == bound_ui_source || !srv_heap) return;
+        wait_idle(); // descriptors may be in use by in-flight frames
+        if (bound_ui_source) bound_ui_source->Release();
+        bound_ui_source = src;
+        if (bound_ui_source) bound_ui_source->AddRef();
+        ui_samples.clear();
+        write_ui_descriptors();
+    }
+
+    void evaluate_ui(uint64_t ui_pixels) {
+        const double screen = (double)std::max<uint64_t>((uint64_t)bb_w * bb_h, 1);
+        const double frac = (double)ui_pixels / screen;
+        ui_samples.push_back(frac);
+        if (ui_samples.size() > 8) ui_samples.erase(ui_samples.begin());
+        double avg = 0;
+        for (double v : ui_samples) avg += v;
+        avg /= (double)ui_samples.size();
+        char buf[200];
+        if (ui_samples.size() >= 4 && avg > 0.45) {
+            // most of the screen "differs": this is not the game's image before the UI
+            ui_rejected = bound_ui_source;
+            std::snprintf(buf, sizeof buf, "off: the game's image before the UI did not match the screen (%.0f%% differed)", avg * 100.0);
+        } else {
+            std::snprintf(buf, sizeof buf, "on (%.0f%% of the screen is UI)", frac * 100.0);
+        }
+        ui_status = buf;
+    }
+
     // (Re)writes the descriptors that point at the game-light resources.
     void write_env_descriptors() {
         if (!srv_heap || !white || !dummy_depth) return;
@@ -622,6 +767,7 @@ struct AvatarRenderer::Impl {
         write_srv((int)env_pass_slot + 2, white);
         write_srv((int)env_pass_slot + 3, dummy_depth, DXGI_FORMAT_R32_FLOAT);
         write_srv((int)env_pass_slot + 4, white);
+        write_ui_descriptors();
     }
 
     bool ensure_env_targets() {
@@ -763,7 +909,7 @@ struct AvatarRenderer::Impl {
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 1;
         d.RTVFormats[0] = rtv_format;
-        d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        d.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         d.SampleDesc.Count = 1;
         d.SampleMask = 0xFFFFFFFF;
 
@@ -796,6 +942,12 @@ struct AvatarRenderer::Impl {
         d.DepthStencilState.DepthEnable = TRUE;
         d.DepthStencilState.DepthWriteMask = (key & 4) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = (key & 8) ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        // stencil 1 = game UI on this pixel (see ps_uimask): the avatar is not drawn there
+        d.DepthStencilState.StencilEnable = TRUE;
+        d.DepthStencilState.StencilReadMask = 1;
+        d.DepthStencilState.StencilWriteMask = 0;
+        d.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+        d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
 
         ID3D12PipelineState* p = nullptr;
         if (FAILED(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&p))) {
@@ -830,9 +982,9 @@ struct AvatarRenderer::Impl {
         {
             D3D12_QUERY_HEAP_DESC qd{};
             qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
-            qd.Count = kFrames * 3;
+            qd.Count = kFrames * 4;
             if (FAILED(device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&query_heap))) query_heap = nullptr;
-            query_readback = create_buffer(device, kFrames * 3 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            query_readback = create_buffer(device, kFrames * 4 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         }
         ring = create_buffer(device, kUploadRingSize * kFrames, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         if (!ring) {
@@ -1058,11 +1210,11 @@ struct AvatarRenderer::Impl {
         rd.Height = bb_h;
         rd.DepthOrArraySize = 1;
         rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_D32_FLOAT;
+        rd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         rd.SampleDesc.Count = 1;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_CLEAR_VALUE cv{};
-        cv.Format = DXGI_FORMAT_D32_FLOAT;
+        cv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         cv.DepthStencil.Depth = 0.0f;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
                                                    __uuidof(ID3D12Resource), (void**)&depth))) {
@@ -1072,7 +1224,7 @@ struct AvatarRenderer::Impl {
         depth_w = bb_w;
         depth_h = bb_h;
         D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
-        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         device->CreateDepthStencilView(depth, &dd, dsv_heap->GetCPUDescriptorHandleForHeapStart());
         return true;
@@ -1096,6 +1248,8 @@ const std::string& AvatarRenderer::status() const { return m->status; }
 std::string AvatarRenderer::check_status() const { return m->check_status; }
 uint64_t AvatarRenderer::visible_pixels() const { return m->last_pixels; }
 int AvatarRenderer::empty_probes() const { return m->empty_probes; }
+std::string AvatarRenderer::ui_status() const { return m->ui_status; }
+ID3D12Resource* AvatarRenderer::ui_rejected() const { return m->ui_rejected; }
 uint32_t AvatarRenderer::backbuffer_width() const { return m->bb_w; }
 uint32_t AvatarRenderer::backbuffer_height() const { return m->bb_h; }
 bool AvatarRenderer::has_model() const { return m->model_loaded; }
@@ -1206,7 +1360,7 @@ bool AvatarRenderer::set_model(const VrmModel& model, std::string& error) {
     const size_t tables = m->materials.size() + 1;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = (UINT)(tables * 5 + 5 + kFrames);
+    hd.NumDescriptors = (UINT)(tables * 5 + 10 + kFrames);
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(m->device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&m->srv_heap))) {
         error = "descriptor heap creation failed";
@@ -1228,7 +1382,8 @@ bool AvatarRenderer::set_model(const VrmModel& model, std::string& error) {
         m->write_srv(slot + 3, m->dummy_depth, DXGI_FORMAT_R32_FLOAT);
     }
     m->env_pass_slot = (uint32_t)(tables * 5);
-    m->bone_slot_base = (uint32_t)(tables * 5 + 5);
+    m->ui_slot = (uint32_t)(tables * 5 + 5);
+    m->bone_slot_base = (uint32_t)(tables * 5 + 10);
     m->write_env_descriptors();
     for (int i = 0; i < kFrames; ++i) m->write_srv((int)m->bone_slot_base + i, m->bone_tex[i]);
     m->bound_scene_depth = nullptr;
@@ -1258,6 +1413,23 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
 
     s.bind_scene_depth(f.occlusion ? f.scene_depth : nullptr);
+    // UI layering needs the game's image before the UI, a copy of the finished frame and the mask pipeline
+    bool ui_active = f.ui_mask && f.scene_output && f.scene_output != s.ui_rejected &&
+                     unorm_view_for(f.scene_output->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
+                     unorm_view_for(s.bb_format) != DXGI_FORMAT_UNKNOWN && s.get_mask_pso() != nullptr;
+    if (ui_active && !s.ensure_env_targets()) ui_active = false;
+    s.bind_ui_source(ui_active ? f.scene_output : nullptr);
+    if (!f.ui_mask) {
+        s.ui_status = "off (setting)";
+    } else if (!f.scene_output) {
+        s.ui_status = "off: the game's image before the UI was not found";
+    } else if (f.scene_output == s.ui_rejected) {
+        // keep the rejection message
+    } else if (unorm_view_for(f.scene_output->GetDesc().Format) == DXGI_FORMAT_UNKNOWN ||
+               unorm_view_for(s.bb_format) == DXGI_FORMAT_UNKNOWN) {
+        s.ui_status = "off: unsupported colour format (HDR output?) " + std::to_string((int)f.scene_output->GetDesc().Format) + "/" +
+                      std::to_string((int)s.bb_format);
+    }
 
     // frame context
     s.frame_index = (s.frame_index + 1) % kFrames;
@@ -1266,19 +1438,23 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.fence->SetEventOnCompletion(fr.fence_value, s.fence_event);
         WaitForSingleObject(s.fence_event, 1000);
     }
-    if (fr.probes > 0 && s.query_readback) {
+    if ((fr.probes > 0 || s.ui_probe_pending[s.frame_index]) && s.query_readback) {
         uint64_t* q = nullptr;
-        const SIZE_T off = (SIZE_T)s.frame_index * 3 * sizeof(uint64_t);
-        D3D12_RANGE rr{off, off + 3 * sizeof(uint64_t)};
+        const SIZE_T off = (SIZE_T)s.frame_index * 4 * sizeof(uint64_t);
+        D3D12_RANGE rr{off, off + 4 * sizeof(uint64_t)};
         if (SUCCEEDED(s.query_readback->Map(0, &rr, (void**)&q)) && q) {
-            const uint64_t* v = q + (size_t)s.frame_index * 3;
-            Impl::ProbeSample ps{v[0], fr.probes == 3 ? v[1] : v[0], fr.probes == 3 ? v[2] : 0};
+            const uint64_t* v = q + (size_t)s.frame_index * 4;
+            if (fr.probes > 0) {
+                Impl::ProbeSample ps{v[0], fr.probes == 3 ? v[1] : v[0], fr.probes == 3 ? v[2] : 0};
+                s.evaluate_probe(ps, fr.probes == 3);
+            }
+            if (s.ui_probe_pending[s.frame_index]) s.evaluate_ui(v[3]);
             D3D12_RANGE none{0, 0};
             s.query_readback->Unmap(0, &none);
-            s.evaluate_probe(ps, fr.probes == 3);
         }
     }
     fr.probes = 0;
+    s.ui_probe_pending[s.frame_index] = false;
     s.ring_head = 0;
     if (FAILED(fr.alloc->Reset()) || FAILED(s.cmd->Reset(fr.alloc, nullptr))) {
         return;
@@ -1316,6 +1492,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     fc.flags[0] = (depth_usable && s.depth_mode != 2) ? 1.0f : 0.0f;
     fc.flags[1] = (f.reverse_z != (s.depth_mode == 1)) ? 1.0f : 0.0f;
     fc.depth_mode[0] = s.depth_mode == 1 ? 1.0f : 0.0f;
+    fc.depth_mode[1] = 0.07f; // UI mask threshold
     fc.flags[2] = (is_srgb_format(s.bb_format) || s.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 0.0f : 1.0f;
     fc.flags[3] = f.depth_bias;
     const bool game_light = f.game_light && s.ensure_env_targets() && s.get_env_pso();
@@ -1389,8 +1566,9 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.cmd->SetGraphicsRootDescriptorTable(2, bh);
     };
 
-    if (game_light) {
-        // copy the game's finished frame (before the avatar is drawn) and shrink it into the light map
+    const bool copy_frame = game_light || ui_active;
+    if (copy_frame) {
+        // copy the game's finished frame (before the avatar is drawn): light map source and UI mask input
         D3D12_RESOURCE_BARRIER c0[2] = {transition(bb, rest_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                         transition(bone_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         s.cmd->ResourceBarrier(2, c0);
@@ -1398,8 +1576,14 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         D3D12_RESOURCE_BARRIER c1[3] = {transition(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
                                         transition(s.scene_copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                                         transition(s.env_rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
-        s.cmd->ResourceBarrier(3, c1);
-
+        s.cmd->ResourceBarrier(game_light ? 3 : 2, c1);
+    } else {
+        D3D12_RESOURCE_BARRIER b0[2] = {transition(bb, rest_state, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                        transition(bone_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        s.cmd->ResourceBarrier(2, b0);
+    }
+    if (game_light) {
+        // shrink the frame copy into the light map
         D3D12_CPU_DESCRIPTOR_HANDLE env_rtv = s.rtv_heap->GetCPUDescriptorHandleForHeapStart();
         env_rtv.ptr += s.rtv_inc;
         s.cmd->OMSetRenderTargets(1, &env_rtv, FALSE, nullptr);
@@ -1414,17 +1598,12 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.cmd->SetGraphicsRootDescriptorTable(3, et);
         s.cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         s.cmd->DrawInstanced(3, 1, 0, 0);
-
-        D3D12_RESOURCE_BARRIER c2[2] = {transition(s.env_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                                        transition(s.scene_copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-        s.cmd->ResourceBarrier(2, c2);
-    } else {
-        D3D12_RESOURCE_BARRIER b0[2] = {transition(bb, rest_state, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                                        transition(bone_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-        s.cmd->ResourceBarrier(2, b0);
+        D3D12_RESOURCE_BARRIER c2 = transition(s.env_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        s.cmd->ResourceBarrier(1, &c2);
     }
     s.cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-    s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+    s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+    s.cmd->OMSetStencilRef(0);
 
     D3D12_VIEWPORT vp{0, 0, (float)s.bb_w, (float)s.bb_h, 0.0f, 1.0f};
     D3D12_RECT sc{0, 0, (LONG)s.bb_w, (LONG)s.bb_h};
@@ -1492,7 +1671,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
 
     // depth self-check (invisible: no color writes), then clear our depth for the real draw
     if (probe_count > 0) {
-        const UINT q0 = (UINT)s.frame_index * 3;
+        const UINT q0 = (UINT)s.frame_index * 4;
         for (int i = 0; i < probe_count; ++i) {
             s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
             s.cmd->SetGraphicsRootConstantBufferView(0, probe_cb[i]);
@@ -1506,11 +1685,30 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
         s.cmd->SetGraphicsRootConstantBufferView(0, cb);
     }
+    // UI mask: stencil 1 where the game's UI is (the avatar's pipelines only draw where stencil is 0)
+    if (ui_active) {
+        s.cmd->SetPipelineState(s.mask_pso);
+        D3D12_GPU_DESCRIPTOR_HANDLE ut = s.srv_heap->GetGPUDescriptorHandleForHeapStart();
+        ut.ptr += (UINT64)s.ui_slot * s.srv_inc;
+        s.cmd->SetGraphicsRootDescriptorTable(3, ut);
+        s.cmd->OMSetStencilRef(1);
+        const bool measure = probe; // same cadence as the depth self-check
+        const UINT qi = (UINT)s.frame_index * 4 + 3;
+        if (measure) s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi);
+        s.cmd->DrawInstanced(3, 1, 0, 0);
+        if (measure) {
+            s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi);
+            s.cmd->ResolveQueryData(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi, 1, s.query_readback, (UINT64)qi * sizeof(uint64_t));
+            s.ui_probe_pending[s.frame_index] = true;
+        }
+        s.cmd->OMSetStencilRef(0);
+    }
     draw_prims(0, false);
 
-    D3D12_RESOURCE_BARRIER b1[2] = {transition(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, rest_state),
-                                    transition(bone_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-    s.cmd->ResourceBarrier(2, b1);
+    D3D12_RESOURCE_BARRIER b1[3] = {transition(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, rest_state),
+                                    transition(bone_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                                    transition(s.scene_copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
+    s.cmd->ResourceBarrier(copy_frame ? 3 : 2, b1);
     s.cmd->Close();
     ID3D12CommandList* lists[] = {s.cmd};
     s.queue->ExecuteCommandLists(1, lists);

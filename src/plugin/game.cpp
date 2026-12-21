@@ -316,6 +316,27 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         for (const auto& k : m_keep) {
             if (!k.empty() && lname.find(k) != std::string::npos) keep = true;
         }
+        if (m_show_weapons && !keep) {
+            // Body parts (armor, face, hair) are skinned to the hunter's body joints; a weapon has its own joints
+            // (or none). MH Rise weapon objects are named after the weapon type, e.g. DB_R085 for dual blades.
+            void* tr = re::call(go, "get_Transform").ptr();
+            void* joints = re::is_managed(tr) ? re::invoke(jm.transform_get_joints, tr).ptr() : nullptr;
+            const int nj = re::array_count(joints);
+            bool body = false;
+            for (int i = 0; i < nj && !body; ++i) {
+                const std::string jn = re::read_string(re::invoke(jm.get_name, re::array_element(joints, i)).ptr());
+                body = jn == "Waist_00" || jn == "Spine_01" || jn == "Head_00" || jn == "Neck_00" || jn == "L_Leg_00" ||
+                       jn == "R_Leg_00" || jn == "L_Arm_01" || jn == "R_Arm_01";
+            }
+            if (nj > 0) {
+                keep = !body;
+            } else {
+                static const char* weapon_prefixes[] = {"gs_", "ls_", "ss_", "db_", "hm_", "hh_", "la_", "gl_", "sa_", "cb_",
+                                                        "ig_", "lbg_", "hbg_", "lg_", "hg_", "bw_", "bow_", "wp_"};
+                for (auto p : weapon_prefixes)
+                    if (lname.rfind(p, 0) == 0) keep = true;
+            }
+        }
         found.push_back({mesh, !keep});
         m_scan_names.emplace_back(name, !keep);
     };
@@ -574,6 +595,86 @@ ID3D12Resource* as_depth_resource(uintptr_t candidate) {
     return res;
 }
 
+bool is_color_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// A screen-sized colour texture (render target the game draws its image into)
+ID3D12Resource* as_color_resource(uintptr_t candidate, uint32_t bw, uint32_t bh) {
+    if (!re::readable((void*)candidate, 16)) return nullptr;
+    uintptr_t vt = 0;
+    if (!re::safe_read(candidate, vt) || !re::readable((void*)vt, 8 * 16)) return nullptr;
+    uintptr_t fn0 = 0;
+    if (!re::safe_read(vt, fn0) || !in_d3d12_module((void*)fn0)) return nullptr;
+    auto unk = (IUnknown*)candidate;
+    ID3D12Resource* res = nullptr;
+    if (FAILED(unk->QueryInterface(__uuidof(ID3D12Resource), (void**)&res)) || res == nullptr) return nullptr;
+    const auto desc = res->GetDesc();
+    res->Release();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !is_color_format(desc.Format)) return nullptr;
+    if (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return nullptr;
+    if (desc.SampleDesc.Count != 1 || desc.Width < 320 || desc.Height < 180) return nullptr;
+    if (bw && bh) {
+        const double rw = (double)desc.Width / bw, rh = (double)desc.Height / bh;
+        if (rw < 0.3 || rw > 2.1 || rh < 0.3 || rh > 2.1 || std::fabs(rw - rh) > 0.05) return nullptr; // screen shaped
+    }
+    return res;
+}
+
+// via.render.TargetState -> first render target view -> texture -> native resource. The layouts differ between
+// engine versions, so the pointers are searched (each step validated) instead of read at fixed offsets.
+ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh) {
+    if (ts == nullptr || !re::readable(ts, 0x40)) return nullptr;
+    auto from_texture = [&](uintptr_t tex) -> ID3D12Resource* {
+        if (!re::readable((void*)tex, 0x40)) return nullptr;
+        if (auto r = as_color_resource(tex, bw, bh)) return r;
+        for (int off = 0x10; off < 0x240; off += 8) {
+            uintptr_t c = 0;
+            if (!re::safe_read(tex + off, c) || c == 0) continue;
+            if (auto r = as_color_resource(c, bw, bh)) return r;
+            if (!re::readable((void*)c, 0x28)) continue;
+            for (int roff : {0x10, 0x18, 0x20}) {
+                uintptr_t n = 0;
+                if (re::safe_read(c + roff, n) && n)
+                    if (auto r = as_color_resource(n, bw, bh)) return r;
+            }
+        }
+        return nullptr;
+    };
+    for (int rr : {0x10, 0x18, 0x20}) {
+        uintptr_t rtvs = 0;
+        uint32_t num = 0;
+        if (!re::safe_read((uintptr_t)ts + rr, rtvs) || !re::safe_read((uintptr_t)ts + rr + 0x10, num)) continue;
+        if (rtvs == 0 || num == 0 || num > 16 || !re::readable((void*)rtvs, 8)) continue;
+        uintptr_t rtv = 0;
+        if (!re::safe_read(rtvs, rtv) || rtv == 0 || !re::readable((void*)rtv, 0x100)) continue;
+        for (int off = 0x08; off <= 0x100; off += 8) {
+            uintptr_t tex = 0;
+            if (!re::safe_read(rtv + off, tex) || tex == 0) continue;
+            if (auto r = from_texture(tex)) return r;
+        }
+    }
+    return nullptr;
+}
+
 ID3D12Resource* resolve_texture(void* tex) {
     static int cached_off = -1, cached_roff = -1;
     if (tex == nullptr) return nullptr;
@@ -751,6 +852,52 @@ void SceneDepthFinder::update(uint32_t bw, uint32_t bh) {
         if (m_resource) m_resource->AddRef();
     }
     m_cooldown = r ? 30 : 180;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Scene image before the UI
+// ------------------------------------------------------------------------------------------------
+void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Resource* rejected) {
+    if (rejected && std::find(m_rejected.begin(), m_rejected.end(), rejected) == m_rejected.end()) {
+        m_rejected.push_back(rejected);
+        m_cooldown = 0; // look for another one now
+    }
+    if (m_cooldown > 0) {
+        --m_cooldown;
+        return;
+    }
+    m_cooldown = 60;
+    if (layer != m_layer) m_rejected.clear();
+    m_layer = layer;
+    ID3D12Resource* found = nullptr;
+    std::string where;
+    if (layer != nullptr && re::is_managed(layer)) {
+        for (const char* name : {"OutputTarget", "PostMainTarget"}) {
+            void* ts = nullptr;
+            if (!re::get_reflection_property(layer, name, &ts, sizeof(ts)) || ts == nullptr) continue;
+            ID3D12Resource* r = resolve_target_state(ts, bw, bh);
+            if (r == nullptr) continue;
+            if (std::find(m_rejected.begin(), m_rejected.end(), r) != m_rejected.end()) continue;
+            found = r;
+            where = name;
+            break;
+        }
+    }
+    if (found != m_resource) {
+        if (m_resource) m_resource->Release();
+        m_resource = found;
+        if (m_resource) m_resource->AddRef();
+        if (found) {
+            const auto d = found->GetDesc();
+            re::log_info("Scene image before the UI: %s %ux%u format %d", where.c_str(), (unsigned)d.Width, d.Height, (int)d.Format);
+        }
+    }
+    if (m_resource) {
+        const auto d = m_resource->GetDesc();
+        m_status = where + " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
+    } else {
+        m_status = layer ? "not found on the scene layer" : "no scene layer yet";
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
