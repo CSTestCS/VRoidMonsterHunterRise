@@ -34,6 +34,11 @@ struct FrameData {
     Vec3 light_dir{0.3f, 0.8f, 0.5f}; // towards the light, world space
     bool flip_winding{false};
     float depth_bias{0.0005f};
+    // scene depth comparison: our projection's z terms (z_ndc = -p10 + p14 / distance) and how far in front of the
+    // avatar a surface must be to hide it
+    float proj_p10{-1.0f};
+    float proj_p14{-0.1f};
+    float occlusion_margin{0.15f};
 
     // lighting from the game: the avatar is lit by the game's sun color and by light estimated from the game's own
     // frame around it (follows time of day, weather, caves, shade, fire...). Off: fixed toon lighting.
@@ -57,6 +62,11 @@ public:
     bool has_model() const;
 
     void render(const FrameData& frame);
+    // Call on every present, before render(): samples the brightness of the middle of the game's frame.
+    void measure_frame();
+    // Mean and brightest value (0..1, max of r,g,b) of the last sample; -1 when unknown (unsupported format).
+    float frame_brightness() const;
+    float frame_peak() const;
     // Renders into any RGBA render target that is in `target_state` (a D3D12_RESOURCE_STATES value) before and after.
     void render_to(const FrameData& frame, ID3D12Resource* target, int target_state);
 

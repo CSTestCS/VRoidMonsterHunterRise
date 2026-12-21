@@ -152,6 +152,7 @@ private:
     int m_cooldown{0};
     std::vector<ID3D12Resource*> m_rejected; // compared only
     std::string m_status{"not searched yet"};
+    std::string m_tried;
 };
 
 // The game's main directional light (sun / moon), read from the scene's via.render.DirectionalLight components.

@@ -34,11 +34,11 @@ cbuffer Frame : register(b0) {
     float4 g_light_dir;      // xyz: direction towards the light
     float4 g_light;          // x: brightness, y: ambient, z: shade strength
     float4 g_screen;         // back buffer w,h, scene depth w,h
-    float4 g_flags;          // x: occlusion, y: reverse z, z: encode sRGB, w: depth bias
+    float4 g_flags;          // x: occlusion, y: occlusion margin (m), z: encode sRGB, w: relative depth tolerance
     float4 g_sun;            // rgb: game sun color (luminance 1), w: 1 = light from the game
     float4 g_env;            // x: exposure, y: color saturation kept, z: env texel size u, w: env texel size v
     float4 g_depth_mode;     // x: 1 = compare 1 - z with the game's depth (the game's buffer uses the other depth direction)
-                             // y: UI mask colour threshold
+                             // y: UI mask colour threshold, z/w: our projection's P10 / P14 (depth -> distance)
 };
 
 cbuffer Material : register(b1) {
@@ -193,12 +193,15 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
         float2 uv = i.pos.xy / g_screen.xy;
         int2 dp = int2(uv * g_screen.zw);
         float sd = g_scene_depth.Load(int3(dp, 0));
-        float z = g_depth_mode.x > 0.5 ? 1.0 - i.pos.z : i.pos.z;
-        if (g_flags.y > 0.5) {
-            if (sd > 0.0 && z < sd * (1.0 - g_flags.w)) discard;
-        } else {
-            if (sd < 1.0 && z > sd + (1.0 - sd) * g_flags.w) discard;
-        }
+        // Compare real distances, not depth values: the game's depth is turned back into a distance with our
+        // projection (z_ndc = -P10 + P14 / d), read the other way round when the game's buffer uses the other depth
+        // direction. Surfaces less than a margin in front of the avatar do not hide it (the hidden hunter may still
+        // be in the game's depth buffer).
+        float ndc = g_depth_mode.x > 0.5 ? 1.0 - sd : sd;
+        float den = ndc + g_depth_mode.z;
+        float ds = abs(den) > 1e-12 ? g_depth_mode.w / den : -1.0;
+        float da = i.pos.w;
+        if (ds > 0.0 && ds < da * (1.0 - g_flags.w) - g_flags.y) discard;
     }
 
     float4 tex = g_base.Sample(g_samp, i.uv);
@@ -524,6 +527,20 @@ struct AvatarRenderer::Impl {
     bool model_loaded{false};
     size_t palette_size{0};
 
+    // frame brightness: a 64x64 box in the middle of the game's finished frame (before the avatar), read back
+    // a few frames later. Used to wait for loading screens / fades to end.
+    static constexpr UINT kLumBox = 64;
+    ID3D12CommandAllocator* lum_alloc[2]{};
+    ID3D12GraphicsCommandList* lum_cmd{};
+    ID3D12Resource* lum_rb[2]{};
+    uint64_t lum_fence[2]{};
+    DXGI_FORMAT lum_format[2]{};
+    bool lum_pending[2]{};
+    int lum_slot{0};
+    int lum_counter{0};
+    float frame_luma{-1.0f};
+    float frame_peak{-1.0f};
+
     ~Impl() { release_all(); }
 
     void wait_idle() {
@@ -586,6 +603,10 @@ struct AvatarRenderer::Impl {
         for (auto& t : bone_tex) safe_release(t);
         safe_release(query_heap);
         safe_release(query_readback);
+        for (auto& a : lum_alloc) safe_release(a);
+        for (auto& r : lum_rb) safe_release(r);
+        safe_release(lum_cmd);
+        lum_pending[0] = lum_pending[1] = false;
         safe_release(bound_ui_source);
         for (auto& f : frames) f.probes = 0;
         safe_release(rtv_heap);
@@ -1404,6 +1425,116 @@ void AvatarRenderer::render(const FrameData& f) {
     bb->Release();
 }
 
+void AvatarRenderer::measure_frame() {
+    auto& s = *m;
+    if (!s.device_ok || !s.swapchain || !s.fence) return;
+    if (++s.lum_counter % 6 != 0) return;
+    const UINT box = Impl::kLumBox;
+    const UINT pitch = box * 4; // 256: the required row alignment
+    // read the oldest finished measurement
+    const int slot = s.lum_slot;
+    s.lum_slot ^= 1;
+    if (s.lum_pending[slot]) {
+        if (s.fence->GetCompletedValue() < s.lum_fence[slot]) return; // not done yet: try again later
+        uint8_t* p = nullptr;
+        D3D12_RANGE rr{0, (SIZE_T)pitch * box};
+        if (SUCCEEDED(s.lum_rb[slot]->Map(0, &rr, (void**)&p)) && p) {
+            const DXGI_FORMAT fmt = s.lum_format[slot];
+            double sum = 0;
+            float peak = 0;
+            for (UINT i = 0; i < box * box; ++i) {
+                const uint8_t* q = p + (size_t)i * 4;
+                float r, g, b;
+                if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS) {
+                    uint32_t v;
+                    std::memcpy(&v, q, 4);
+                    r = (float)(v & 1023) / 1023.0f;
+                    g = (float)((v >> 10) & 1023) / 1023.0f;
+                    b = (float)((v >> 20) & 1023) / 1023.0f;
+                } else {
+                    r = q[0] / 255.0f;
+                    g = q[1] / 255.0f;
+                    b = q[2] / 255.0f;
+                }
+                const float l = std::max(r, std::max(g, b));
+                sum += l;
+                peak = std::max(peak, l);
+            }
+            s.frame_luma = (float)(sum / (box * box));
+            s.frame_peak = peak;
+            D3D12_RANGE none{0, 0};
+            s.lum_rb[slot]->Unmap(0, &none);
+        }
+        s.lum_pending[slot] = false;
+    }
+
+    const UINT bb_index = s.swapchain->GetCurrentBackBufferIndex();
+    ID3D12Resource* bb = nullptr;
+    if (FAILED(s.swapchain->GetBuffer(bb_index, __uuidof(ID3D12Resource), (void**)&bb)) || !bb) return;
+    const auto d = bb->GetDesc();
+    const DXGI_FORMAT fmt = d.Format;
+    const bool supported = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                           fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                           fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    if (!supported || d.Width < box * 2 || d.Height < box * 2) {
+        s.frame_luma = -1.0f; // unknown: never wait on it
+        bb->Release();
+        return;
+    }
+    if (!s.lum_cmd) {
+        for (auto& a : s.lum_alloc) {
+            if (FAILED(s.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&a))) a = nullptr;
+        }
+        for (auto& r : s.lum_rb) r = create_buffer(s.device, (uint64_t)pitch * box, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (s.lum_alloc[0] && s.lum_alloc[1] && s.lum_rb[0] && s.lum_rb[1] &&
+            SUCCEEDED(s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.lum_alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                                  (void**)&s.lum_cmd))) {
+            s.lum_cmd->Close();
+        } else {
+            safe_release(s.lum_cmd);
+        }
+    }
+    if (!s.lum_cmd || s.lum_pending[slot]) {
+        bb->Release();
+        return;
+    }
+    if (FAILED(s.lum_alloc[slot]->Reset()) || FAILED(s.lum_cmd->Reset(s.lum_alloc[slot], nullptr))) {
+        bb->Release();
+        return;
+    }
+    auto b0 = transition(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    s.lum_cmd->ResourceBarrier(1, &b0);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = s.lum_rb[slot];
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Offset = 0;
+    dst.PlacedFootprint.Footprint.Format = fmt;
+    dst.PlacedFootprint.Footprint.Width = box;
+    dst.PlacedFootprint.Footprint.Height = box;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = pitch;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = bb;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    const UINT x0 = (UINT)(d.Width / 2 - box / 2), y0 = d.Height / 2 - box / 2;
+    D3D12_BOX sb{x0, y0, 0, x0 + box, y0 + box, 1};
+    s.lum_cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, &sb);
+    auto b1 = transition(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    s.lum_cmd->ResourceBarrier(1, &b1);
+    s.lum_cmd->Close();
+    ID3D12CommandList* lists[] = {s.lum_cmd};
+    s.queue->ExecuteCommandLists(1, lists);
+    s.lum_fence[slot] = ++s.fence_counter;
+    s.queue->Signal(s.fence, s.lum_fence[slot]);
+    s.lum_format[slot] = fmt;
+    s.lum_pending[slot] = true;
+    bb->Release();
+}
+
+float AvatarRenderer::frame_brightness() const { return m->frame_luma; }
+float AvatarRenderer::frame_peak() const { return m->frame_peak; }
+
 void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int target_state) {
     auto& s = *m;
     if (!s.device_ok || !s.model_loaded || !f.draw || f.palette.size() != s.palette_size) return;
@@ -1490,11 +1621,13 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     const bool depth_usable = f.occlusion && s.bound_scene_depth;
     fc.flags[0] = (depth_usable && s.depth_mode != 2) ? 1.0f : 0.0f;
-    fc.flags[1] = (f.reverse_z != (s.depth_mode == 1)) ? 1.0f : 0.0f;
+    fc.flags[1] = f.occlusion_margin;
     fc.depth_mode[0] = s.depth_mode == 1 ? 1.0f : 0.0f;
+    fc.depth_mode[2] = f.proj_p10;
+    fc.depth_mode[3] = f.proj_p14;
     fc.depth_mode[1] = 0.07f; // UI mask threshold
     fc.flags[2] = (is_srgb_format(s.bb_format) || s.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 0.0f : 1.0f;
-    fc.flags[3] = f.depth_bias;
+    fc.flags[3] = 0.01f + f.depth_bias * 10.0f;
     const bool game_light = f.game_light && s.ensure_env_targets() && s.get_env_pso();
     fc.sun[0] = f.sun_color.x;
     fc.sun[1] = f.sun_color.y;
@@ -1518,7 +1651,6 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     for (int i = 0; i < probe_count; ++i) {
         FrameConstants pc = fc;
         pc.flags[0] = i == 0 ? 0.0f : 1.0f;
-        pc.flags[1] = (f.reverse_z != (i == 2)) ? 1.0f : 0.0f;
         pc.depth_mode[0] = i == 2 ? 1.0f : 0.0f;
         probe_cb[i] = s.ring_alloc(&pc, sizeof(pc));
         if (!probe_cb[i]) {

@@ -31,7 +31,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.3.0";
+constexpr const char* kVersion = "1.3.1";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -273,6 +273,13 @@ struct State {
     int cam_alt{-1};
     int cam_alt_frames{0};
     bool hunter_on_screen{false};
+    // loading screens: the middle of the game's frame (render thread -> game thread), and the wait for it
+    float frame_luma{-1.0f};
+    float frame_peak{-1.0f};
+    bool scene_visible{false};
+    int bright_frames{0};
+    int dark_frames{0};
+    uint64_t gate_skeleton_id{0};
     int settle_frames{0};
     uint64_t settle_skeleton_id{0};
     int cam_miss{0};
@@ -402,6 +409,8 @@ void write_status() {
         s["renderer"] = g->renderer_status;
         s["avatar_check"] = g->check_status;
         s["ui_layering"] = g->ui_status + " [" + g->scene_out.status() + "]";
+        s["game_picture"] = std::string{g->scene_visible ? "visible" : "waiting for the loading screen / fade to end"} +
+                            (g->frame_luma < 0 ? " (brightness not measurable)" : "");
         s["gpu_error"] = g->gpu_error;
     }
     s["gpu_ready"] = g->gpu_ready_id.load() != 0 && g->gpu_ready_id.load() == g->avatar.id;
@@ -810,8 +819,31 @@ void on_begin_rendering() {
             st.scene_out.update(st.depth.layer(), st.bb_w.load(), st.bb_h.load(), rejected);
         }
 
+        // Loading screens and fades: the game can wait on the hunter's meshes while its picture is black. Keep
+        // the hunter as the game made it (and draw no avatar) until the picture has been back for a moment.
+        {
+            float luma, peak;
+            {
+                std::lock_guard lk{st.mtx};
+                luma = st.frame_luma;
+                peak = st.frame_peak;
+            }
+            const bool dark = luma >= 0.0f && luma < 0.012f && peak < 0.05f;
+            if (st.gate_skeleton_id != st.hunter.skeleton_id()) {
+                st.gate_skeleton_id = st.hunter.skeleton_id();
+                st.scene_visible = false;
+                st.bright_frames = 0;
+            }
+            st.dark_frames = dark ? st.dark_frames + 1 : 0;
+            if (st.dark_frames > 30) { // about half a second of a black picture
+                st.scene_visible = false;
+                st.bright_frames = 0;
+            }
+            if (!st.scene_visible && !dark && ++st.bright_frames >= 75) st.scene_visible = true;
+        }
+
         // Only hide the hunter once the avatar can actually be drawn.
-        if (gpu_ready && st.settings.hide_hunter) {
+        if (gpu_ready && st.settings.hide_hunter && st.scene_visible) {
             st.hider.set_keep_patterns(st.settings.keep_visible);
             st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
             st.hider.set_show_weapons(st.settings.show_weapons);
@@ -842,6 +874,8 @@ void on_begin_rendering() {
                        return st.empty_probes >= 4;
                    }()) {
             set_stage("The avatar is drawn but none of it lands on screen (camera or position problem); please send status.json (it includes camera details)");
+        } else if (!st.scene_visible) {
+            set_stage("Waiting for the game's picture (loading screen or fade); the hunter stays visible until it ends");
         } else if (st.settings.hide_hunter && st.hider.hidden_count() == 0) {
             set_stage("Avatar is drawn, but none of the hunter's meshes were found to hide (see Hunter parts)");
         } else {
@@ -858,11 +892,28 @@ void on_begin_rendering() {
             st.settle_frames = 30;
         }
         const bool settled = st.settle_frames <= 0 || --st.settle_frames <= 0;
-        fd.draw = gpu_ready && settled && st.hunter_on_screen;
-        fd.view_proj = cam_proj * cam_view;
-        fd.camera_pos = cam_view.inverse().get_translation();
+        fd.draw = gpu_ready && settled && st.hunter_on_screen && st.scene_visible;
+        // Camera-relative rendering: the game's world coordinates are large (often over 1000), which costs the
+        // GPU's 32-bit floats about 0.1 mm per vertex and makes close layers (skin and tight clothes) fight. The
+        // bone matrices are moved so the camera sits at the origin and the view keeps only its rotation.
+        const Vec3 cam_pos = cam_view.inverse().get_translation();
+        fd.view_proj = cam_proj * (cam_view * Mat4::translation(cam_pos));
+        fd.camera_pos = {0, 0, 0};
         fd.reverse_z = is_reverse_z(cam_proj);
         fd.palette = st.palette;
+        for (auto& m : fd.palette) {
+            m.m[12] -= cam_pos.x * m.m[15];
+            m.m[13] -= cam_pos.y * m.m[15];
+            m.m[14] -= cam_pos.z * m.m[15];
+        }
+        // our projection's depth terms, to turn the game's depth back into a distance (z_ndc = -p10 + p14 / d)
+        if (std::fabs(cam_proj.m[11]) > 1e-6f && std::fabs(cam_proj.m[15]) < 1e-4f) {
+            fd.proj_p10 = cam_proj.m[10] / -cam_proj.m[11];
+            fd.proj_p14 = cam_proj.m[14];
+        } else {
+            fd.proj_p10 = -1.0f;
+            fd.proj_p14 = -0.1f;
+        }
         fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
         fd.ui_mask = st.settings.ui_over_avatar;
         fd.scene_output = st.settings.ui_over_avatar ? st.scene_out.resource() : nullptr;
@@ -941,6 +992,8 @@ void on_present() {
         st.empty_probes = st.renderer.empty_probes();
         st.ui_status = st.renderer.ui_status();
         st.ui_rejected = st.renderer.ui_rejected();
+        st.frame_luma = st.renderer.frame_brightness();
+        st.frame_peak = st.renderer.frame_peak();
         if (st.gpu_wanted && st.gpu_wanted_id != st.gpu_uploaded_id) {
             upload = st.gpu_wanted;
             upload_id = st.gpu_wanted_id;
@@ -969,6 +1022,7 @@ void on_present() {
         st.gpu_uploaded_id = upload_id;
     }
 
+    st.renderer.measure_frame(); // before the avatar is drawn into the frame
     if (have_frame) {
         st.renderer.render(frame);
         st.bb_w = st.renderer.backbuffer_width();

@@ -773,12 +773,16 @@ void layer_children(void* layer, std::vector<void*>& out) {
     }
 }
 
-void collect_scene_layers(void* layer, int depth, std::vector<void*>& out, int& budget) {
+void collect_layers(void* layer, const char* type, int depth, std::vector<void*>& out, int& budget) {
     if (layer == nullptr || depth > 10 || --budget < 0) return;
-    if (re::is_a(layer, "via.render.layer.Scene")) out.push_back(layer);
+    if (re::is_a(layer, type)) out.push_back(layer);
     std::vector<void*> children;
     layer_children(layer, children);
-    for (void* c : children) collect_scene_layers(c, depth + 1, out, budget);
+    for (void* c : children) collect_layers(c, type, depth + 1, out, budget);
+}
+
+void collect_scene_layers(void* layer, int depth, std::vector<void*>& out, int& budget) {
+    collect_layers(layer, "via.render.layer.Scene", depth, out, budget);
 }
 
 } // namespace
@@ -871,18 +875,56 @@ void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Reso
     m_layer = layer;
     ID3D12Resource* found = nullptr;
     std::string where;
-    if (layer != nullptr && re::is_managed(layer)) {
-        for (const char* name : {"OutputTarget", "PostMainTarget"}) {
-            void* ts = nullptr;
-            if (!re::get_reflection_property(layer, name, &ts, sizeof(ts)) || ts == nullptr) continue;
-            ID3D12Resource* r = resolve_target_state(ts, bw, bh);
-            if (r == nullptr) continue;
-            if (std::find(m_rejected.begin(), m_rejected.end(), r) != m_rejected.end()) continue;
-            found = r;
-            where = name;
-            break;
-        }
+    std::string tried;
+    // The finished game image before the UI is drawn: the Output layer's "OutputTarget" (tone mapped, where the
+    // GUI layers draw afterwards). The scene layer's targets come last: they are usually HDR (before tone mapping).
+    std::vector<void*> outputs;
+    if (void* root = find_root_layer()) {
+        int budget = 4096;
+        collect_layers(root, "via.render.layer.Output", 0, outputs, budget);
     }
+    struct Cand {
+        void* layer;
+        const char* layer_name;
+        const char* prop;
+    };
+    std::vector<Cand> cands;
+    for (void* o : outputs) {
+        for (const char* p : {"OutputTarget", "LDRTarget", "OutputTargetState"}) cands.push_back({o, "Output", p});
+    }
+    if (layer != nullptr) {
+        for (const char* p : {"OutputTarget", "LDRTarget", "LDRPostProcessTarget", "PostMainTarget"}) cands.push_back({layer, "Scene", p});
+    }
+    for (const auto& c : cands) {
+        if (!re::is_managed(c.layer)) continue;
+        void* ts = nullptr;
+        if (!re::get_reflection_property(c.layer, c.prop, &ts, sizeof(ts)) || ts == nullptr) continue; // no such property
+        std::string label = std::string{c.layer_name} + "." + c.prop;
+        ID3D12Resource* r = resolve_target_state(ts, bw, bh);
+        if (r == nullptr) {
+            tried += label + ": no screen-sized image; ";
+            continue;
+        }
+        const auto d = r->GetDesc();
+        label += " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
+        if (std::find(m_rejected.begin(), m_rejected.end(), r) != m_rejected.end()) {
+            tried += label + " (rejected); ";
+            continue;
+        }
+        if (d.Format == DXGI_FORMAT_R11G11B10_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS || d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+            tried += label + " (HDR, kept as last resort); ";
+            if (found == nullptr) {
+                found = r;
+                where = label;
+            }
+            continue;
+        }
+        found = r;
+        where = label;
+        break;
+    }
+    m_tried = std::to_string(outputs.size()) + " output layer(s); " + tried;
     if (found != m_resource) {
         if (m_resource) m_resource->Release();
         m_resource = found;
@@ -894,10 +936,14 @@ void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Reso
     }
     if (m_resource) {
         const auto d = m_resource->GetDesc();
-        m_status = where + " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
+        m_status = where;
+        (void)d;
     } else {
-        m_status = layer ? "not found on the scene layer" : "no scene layer yet";
+        m_status = "not found";
     }
+    m_status += " [" + m_tried + "]";
+    // a good (non-HDR) image is kept for a while; otherwise look again soon (the game creates its layers late)
+    m_cooldown = (m_resource && where.find("HDR") == std::string::npos && tried.find((where + " (HDR").c_str()) == std::string::npos) ? 600 : 120;
 }
 
 // ------------------------------------------------------------------------------------------------

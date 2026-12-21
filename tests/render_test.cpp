@@ -124,6 +124,7 @@ static bool save_backbuffer(Gfx& g, const std::string& path) {
 }
 
 // Mean luma (0..255) of pixels that differ from the clear color = the avatar.
+static long g_changed_count = 0; // pixel count of the last mean_changed_luma call
 static double mean_changed_luma(Gfx& g, const float* clear) {
     ID3D12Resource* bb = g_target;
     const auto desc = bb->GetDesc();
@@ -172,6 +173,7 @@ static double mean_changed_luma(Gfx& g, const float* clear) {
     }
     rb->Unmap(0, nullptr);
     rb->Release();
+    g_changed_count = count;
     return count ? sum / (double)count : 0.0;
 }
 
@@ -400,6 +402,8 @@ int main(int argc, char** argv) {
     f.view_proj = proj * view;
     f.camera_pos = cam_world.get_translation();
     f.reverse_z = true;
+    f.proj_p10 = 0.0f; // reverse infinite projection: z_ndc = znear / distance
+    f.proj_p14 = znear;
     f.palette = pal;
     f.light_dir = normalize(Vec3{-0.3f, 0.8f, 0.55f});
     f.game_light = false;
@@ -516,6 +520,100 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 4b) as in the game: our camera uses a standard projection (near 0.1, far 5000) far from the world origin,
+    //     while the game's depth buffer is reverse-Z. Ground just behind the avatar, 7 m away, must not hide any
+    //     of it, and a wall 1 m in front of it must hide all of it.
+    {
+        const Vec3 world{1480.0f, 36.0f, -1210.0f};
+        const float n = 0.1f, fa = 5000.0f;
+        Mat4 sp = make_proj(0.75f, (float)W / H, n);
+        sp.m[10] = -fa / (fa - n);
+        sp.m[14] = -fa * n / (fa - n);
+        const Mat4 cam_w = Mat4::translation(world + Vec3{0, 0.95f, 7.0f});
+        const Mat4 v = cam_w.inverse();
+        // what the plugin does: camera-relative bone matrices and view
+        const Vec3 cpos = cam_w.get_translation();
+        FrameData g2 = f;
+        g2.view_proj = sp * (v * Mat4::translation(cpos));
+        g2.camera_pos = {0, 0, 0};
+        g2.reverse_z = false;
+        g2.proj_p10 = sp.m[10];
+        g2.proj_p14 = sp.m[14];
+        for (auto& m : g2.palette) {
+            m.m[12] += world.x - cpos.x;
+            m.m[13] += world.y - cpos.y;
+            m.m[14] += world.z - cpos.z;
+        }
+        g2.game_light = false;
+        const float def_bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+        g2.occlusion = false;
+        g2.scene_depth = nullptr;
+        clear_backbuffer(g, rtv_heap);
+        r.render_to(g2, g_target, D3D12_RESOURCE_STATE_COMMON);
+        g.wait();
+        mean_changed_luma(g, def_bg);
+        const long free_px = g_changed_count;
+        if (!save_backbuffer(g, out + "_far.png")) ++fails;
+        auto run = [&](float dist, bool wall) {
+            ID3D12Resource* d = nullptr;
+            {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd{};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                rd.Width = W;
+                rd.Height = H;
+                rd.DepthOrArraySize = 1;
+                rd.MipLevels = 1;
+                rd.Format = DXGI_FORMAT_R32_TYPELESS;
+                rd.SampleDesc.Count = 1;
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                D3D12_CLEAR_VALUE cv{};
+                cv.Format = DXGI_FORMAT_D32_FLOAT;
+                g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
+                                               __uuidof(ID3D12Resource), (void**)&d);
+                D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+                dd.Format = DXGI_FORMAT_D32_FLOAT;
+                dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                auto dh = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+                g.dev->CreateDepthStencilView(d, &dd, dh);
+                g.begin();
+                g.cmd->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, n / dist, 0, 0, nullptr); // reverse-Z
+                if (wall) { // lower half: a wall 1 m in front of the avatar
+                    D3D12_RECT rect{0, (LONG)(H / 2), (LONG)W, (LONG)H};
+                    g.cmd->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_DEPTH, n / 6.0f, 0, 1, &rect);
+                }
+                auto b = tr(d, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                g.cmd->ResourceBarrier(1, &b);
+                g.submit();
+                g.wait();
+            }
+            g2.occlusion = true;
+            g2.scene_depth = d;
+            for (int i = 0; i < 15 * 14; ++i) r.render_to(g2, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            clear_backbuffer(g, rtv_heap);
+            r.render_to(g2, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            mean_changed_luma(g, def_bg);
+            d->Release();
+            return g_changed_count;
+        };
+        // first a usable depth so the self-check settles on this direction
+        const long behind = run(7.6f, false);
+        const std::string st_behind = r.check_status();
+        const long front = run(7.6f, true);
+        std::printf("game-like camera at 7 m, world offset ~1900 m: %ld pixels without depth, %ld with ground behind (%s), %ld with a "
+                    "wall in front of the lower half\n",
+                    free_px, behind, st_behind.c_str(), front);
+        if (free_px < 500 || behind < free_px * 0.995 || front > free_px * 0.75 || front < free_px * 0.1) {
+            std::printf("FAIL: game-like depth comparison\n");
+            ++fails;
+        }
+        f.occlusion = false;
+        f.scene_depth = nullptr;
+    }
+
     // 5) UI layering: a white "UI" box drawn over the avatar's middle must stay in front of it. The game's image
     //    before the UI is a separate, slightly smaller texture (render scale 98%) without the box.
     {
@@ -624,6 +722,36 @@ int main(int argc, char** argv) {
             ++fails;
         }
         f.scene_output = nullptr;
+    }
+
+    // 6) loading screen detection: the brightness of the middle of the swap chain's current back buffer
+    {
+        auto clear_sc = [&](const float* c) {
+            ID3D12Resource* bb = nullptr;
+            g.sc->GetBuffer(g.sc->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb);
+            ID3D12Resource* keep = g_target;
+            g_target = bb;
+            clear_backbuffer(g, rtv_heap, c);
+            g_target = keep;
+            bb->Release();
+        };
+        const float black[4] = {0, 0, 0, 1};
+        const float grey[4] = {0.4f, 0.4f, 0.4f, 1};
+        float lum[2]{};
+        const float* cs[2] = {black, grey};
+        for (int k = 0; k < 2; ++k) {
+            clear_sc(cs[k]);
+            for (int i = 0; i < 40; ++i) {
+                r.measure_frame();
+                g.wait();
+            }
+            lum[k] = r.frame_brightness();
+        }
+        std::printf("frame brightness: black %.3f, grey %.3f\n", lum[0], lum[1]);
+        if (!(lum[0] >= 0 && lum[0] < 0.01f && lum[1] > 0.3f && lum[1] < 0.5f)) {
+            std::printf("FAIL: frame brightness\n");
+            ++fails;
+        }
     }
 
     std::printf("renderer status: %s\n", r.status().c_str());

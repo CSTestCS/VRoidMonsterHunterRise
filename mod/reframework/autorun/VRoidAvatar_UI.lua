@@ -163,6 +163,7 @@ re.on_draw_ui(function()
     if status.hunter_search then imgui.text("  Hunter search: " .. tostring(status.hunter_search)) end
     if status.avatar_check and status.avatar_check ~= "" then imgui.text("  Avatar on screen: " .. tostring(status.avatar_check)) end
     if status.ui_layering and status.ui_layering ~= "" then imgui.text("  UI in front: " .. tostring(status.ui_layering)) end
+    if status.game_picture and status.game_picture ~= "" then imgui.text("  Game picture: " .. tostring(status.game_picture)) end
     if status.bone_matching and status.bone_matching ~= "" then imgui.text("  Bones matched by: " .. tostring(status.bone_matching)) end
     if status.hidden_meshes then
         imgui.text("  Hunter parts hidden: " .. tostring(status.hidden_meshes) ..
