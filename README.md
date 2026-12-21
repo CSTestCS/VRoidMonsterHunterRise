@@ -48,7 +48,14 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   list is a pass boundary, and the buffer is copied there (inside the game's own command list). The renderer
   measures each copy against the finished frame and keeps the earliest one that differs only a little (the
   HUD); the avatar is then masked where the finished frame differs from that copy. Drawing onto the buffer
-  after the mod's own drawing (REFramework's menu) is ignored.
+  after the mod's own drawing (REFramework's menu) is ignored. The boundaries are tried one per frame; from the
+  one just before the HUD on, the share of the screen that differs from the finished frame can only shrink, so
+  the earliest boundary from which it never grows again is kept.
+* **Frame pairing**: the game thread can hand over the next frame's data while the current picture is presented.
+  The same hooks note which frame data was newest when the game started recording each frame, and the renderer
+  draws that one, so the avatar stays locked to the weapon and the world while the camera turns.
+* **Close objects**: surfaces 2 cm or more in front of the avatar hide it (the weapon on the hunter's back). A probe
+  checks that the hidden hunter is not in the game's depth buffer; if it is, a 15 cm margin is used instead.
 * **Physics**: VRM spring bones (VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`) are
   simulated with the avatar's own sphere and capsule colliders, in world space. A setting controls
   how much the hunter's travel through the world swings them.

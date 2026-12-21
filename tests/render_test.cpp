@@ -807,8 +807,11 @@ int main(int argc, char** argv) {
                 g.submit();
             };
             f.ui_mask = true;
+            int tag_ok = 0;
             for (int i = 0; i < 400; ++i) {
+                uicap::note_frame(1000 + i); // the game thread hands over this frame's data
                 game_frame_sc();
+                if (uicap::frame_tag() == (uint64_t)(1000 + i)) ++tag_ok;
                 r.begin_present(true);
                 r.render(f);
                 // an overlay drawn onto the same buffer after the mod (like REFramework's menu)
@@ -831,6 +834,11 @@ int main(int argc, char** argv) {
             g_target = keep;
             std::printf("HUD copy: %s [%s]; avatar pixels over the HUD box %ld; avatar still drawn (luma %.1f)\n", r.ui_status().c_str(),
                         uicap::status().c_str(), covered_cap, lc);
+            std::printf("frame pairing: %d of 400 frames paired with their own data\n", tag_ok);
+            if (tag_ok < 395) {
+                std::printf("FAIL: frame pairing\n");
+                ++fails;
+            }
             if (covered_cap > covered_before / 50 || r.ui_status().find("screen copy") == std::string::npos || lc < 1.0) {
                 std::printf("FAIL: HUD copy not used\n");
                 ++fails;

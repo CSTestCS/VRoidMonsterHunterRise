@@ -25,6 +25,7 @@
 #include "game.hpp"
 #include "re_api.hpp"
 #include "renderer.hpp"
+#include "ui_capture.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -32,7 +33,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.3";
+constexpr const char* kVersion = "1.4.4";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -268,6 +269,8 @@ struct State {
     // shared with the render thread
     std::mutex mtx;
     std::deque<FrameData> frames;
+    uint64_t frame_counter{0};
+    uint64_t paired_same{0}, paired_older{0}, paired_unknown{0}; // frame pairing statistics
     std::shared_ptr<VrmModel> gpu_wanted; // model the render thread should upload
     uint64_t gpu_wanted_id{0};
     std::atomic<uint64_t> gpu_ready_id{0};
@@ -440,6 +443,14 @@ void write_status() {
     s["depth"] = g->depth.status();
     s["camera"] = g->cam_debug;
     s["slowest_steps"] = g->slowest_steps;
+    {
+        std::lock_guard lk{g->mtx};
+        const double tot = (double)std::max<uint64_t>(g->paired_same + g->paired_older + g->paired_unknown, 1);
+        char b[200];
+        std::snprintf(b, sizeof b, "drew the newest data %.0f%%, older data %.0f%%, pairing not known %.0f%% of presents", g->paired_same * 100.0 / tot,
+                      g->paired_older * 100.0 / tot, g->paired_unknown * 100.0 / tot);
+        s["frame_pairing"] = b;
+    }
     {
         const auto& sun = g->sun.get();
         s["sun"] = json{{"found", sun.valid},
@@ -646,8 +657,11 @@ void restore_hunter() {
 // Frames own one reference to their scene depth resource.
 void push_frame(FrameData&& fd) {
     std::lock_guard lk{g->mtx};
+    fd.id = ++g->frame_counter;
     g->frames.push_back(std::move(fd));
-    const size_t keep = (size_t)g->settings.latency_frames + 1;
+    uicap::note_frame(g->frame_counter);
+    // a few frames are kept: the render thread draws the one the game is presenting (see on_present)
+    const size_t keep = (size_t)g->settings.latency_frames + 4;
     while (g->frames.size() > keep) {
         if (g->frames.front().scene_depth) g->frames.front().scene_depth->Release();
         if (g->frames.front().scene_output) g->frames.front().scene_output->Release();
@@ -1100,7 +1114,23 @@ void on_present() {
             upload_id = st.gpu_wanted_id;
         }
         if (!st.frames.empty()) {
-            frame = st.frames.front();
+            // The game can already have handed over the next frame's data while the current one is being presented.
+            // Draw the frame data the presented picture was made from (found through the command list hooks), or
+            // else the newest; "Frame delay" goes further back.
+            const uint64_t tag = uicap::frame_tag();
+            const int lat = st.settings.latency_frames;
+            int pick = (int)st.frames.size() - 1;
+            int found = -1;
+            for (int i = 0; i < (int)st.frames.size(); ++i)
+                if (tag != 0 && st.frames[i].id == tag) found = i;
+            if (found >= 0) {
+                pick = found;
+                (found == (int)st.frames.size() - 1 ? st.paired_same : st.paired_older)++;
+            } else {
+                st.paired_unknown++;
+            }
+            pick = std::max(0, pick - lat);
+            frame = st.frames[pick];
             if (frame.scene_depth) frame.scene_depth->AddRef();
             if (frame.scene_output) frame.scene_output->AddRef();
             have_frame = true;

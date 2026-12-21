@@ -18,6 +18,7 @@ struct ID3D12Resource;
 namespace vam {
 
 struct FrameData {
+    uint64_t id{0}; // set when handed to the render thread (frame pairing)
     bool draw{false};
     Mat4 view_proj{};
     Vec3 camera_pos{};

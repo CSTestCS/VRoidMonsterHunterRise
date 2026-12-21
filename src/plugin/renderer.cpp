@@ -472,52 +472,78 @@ struct AvatarRenderer::Impl {
     // HUD capture (ui_capture.hpp): this frame's copy of the screen from before the HUD pass
     ID3D12Resource* cur_capture{};
     ID3D12Resource* cur_capture_bb{};
-    // Which pass boundary's copy is the picture before the HUD: found by trying them (search), then kept.
+    // Which pass boundary's copy is the picture before the HUD: found by trying them one after the other (search),
+    // then kept and re-checked.
     int cap_slot{0};
     bool cap_selected{false};
     int cap_wait{0};                     // presents until the search starts (again)
     int cap_missing{0};                  // presents in a row without a copy at cap_slot
-    int cap_boundaries{0};
+    int cap_boundaries{0};               // pass boundaries on the screen buffer in the last frame
+    int cap_max_boundaries{0};           // most seen during this search
     uint32_t cap_check{0};
     double cap_sum[uicap::kSlots]{};
     int cap_n[uicap::kSlots]{};
+    bool cap_bad[uicap::kSlots]{};       // chosen once and found wrong later: skipped
     int ui_probe_slot[kFrames]{};        // the slot whose copy the frame's UI measurement used (-1: not a copy)
     std::string cap_status{"looking for the picture before the HUD"};
+    std::string cap_table;               // the last search's measurements (for status.json)
 
     void cap_restart(int wait, const std::string& why) {
         cap_selected = false;
         cap_slot = 0;
         cap_missing = 0;
         cap_wait = wait;
+        cap_max_boundaries = 0;
         for (int k = 0; k < uicap::kSlots; ++k) cap_sum[k] = 0, cap_n[k] = 0;
         ui_samples.clear();
         cap_status = why;
     }
     void cap_next_slot() {
         cap_missing = 0;
-        if (++cap_slot < uicap::kSlots) return;
-        // The picture before the HUD is the earliest copy that differs from the finished frame only a little
-        // (where the HUD is). Copies taken before the scene was complete differ almost everywhere; copies taken after
-        // the HUD was drawn do not differ at all.
+        ++cap_slot;
+        while (cap_slot < uicap::kSlots && cap_bad[cap_slot]) ++cap_slot;
+        if (cap_slot < uicap::kSlots && cap_slot < std::max(cap_max_boundaries, 1)) return;
+        cap_finish();
+    }
+    // The finished frame = the picture before the HUD + HUD elements drawn over it. So from the boundary just before
+    // the HUD on, the share of the screen that differs from the finished frame can only shrink, pass by pass, down to
+    // nothing. Before that boundary (scene not composed yet, or the buffer still holding an old frame) it is anything.
+    // The choice: the earliest boundary from which the share never grows again, and which still differs a little.
+    void cap_finish() {
+        const int n = std::min(uicap::kSlots, std::max(cap_max_boundaries, 1));
+        double a[uicap::kSlots];
+        bool have[uicap::kSlots];
+        cap_table.clear();
+        for (int k = 0; k < n; ++k) {
+            have[k] = cap_n[k] > 0;
+            a[k] = have[k] ? cap_sum[k] / cap_n[k] : 0.0;
+            char b[32];
+            if (have[k]) std::snprintf(b, sizeof b, "%s#%d %.1f%%", cap_table.empty() ? "" : ", ", k, a[k] * 100.0);
+            else std::snprintf(b, sizeof b, "%s#%d -", cap_table.empty() ? "" : ", ", k);
+            cap_table += b;
+        }
         int best = -1;
-        std::string seen;
-        for (int k = 0; k < uicap::kSlots; ++k) {
-            if (cap_n[k] == 0) continue;
-            const double a = cap_sum[k] / cap_n[k];
-            char b[48];
-            std::snprintf(b, sizeof b, "%s#%d %.1f%%", seen.empty() ? "" : ", ", k, a * 100.0);
-            seen += b;
-            if (best < 0 && a > 0.002 && a < 0.35) best = k;
+        bool ok_after = true; // the share never grows from the next measured boundary on
+        double next = 0.0;    // the share at the next measured boundary
+        bool have_next = false;
+        for (int k = n - 1; k >= 0; --k) {
+            if (!have[k]) continue;
+            const bool ok_here = ok_after && (!have_next || a[k] + 0.005 + 0.15 * a[k] >= next);
+            if (ok_here && !cap_bad[k] && a[k] > 0.002 && a[k] < 0.9) best = k;
+            ok_after = ok_here;
+            next = a[k];
+            have_next = true;
         }
         if (best >= 0) {
             cap_selected = true;
             cap_slot = best;
+            cap_missing = 0;
             ui_samples.clear();
-            cap_status = "on, screen copy before the HUD (copy #" + std::to_string(best) + " of " + seen + ")";
-        } else if (seen.empty()) {
-            cap_restart(600, "off: the game did not draw into the screen buffer in a way the mod could copy (" + uicap::status() + ")");
+            cap_status = "on, screen copy before the HUD (pass " + std::to_string(best) + ")";
+        } else if (cap_table.find('%') == std::string::npos) {
+            cap_restart(600, "off: no copy of the screen could be taken (" + uicap::status() + ")");
         } else {
-            cap_restart(300, "waiting: no copy showed the HUD yet (" + seen + "); trying again (the HUD must be on screen)");
+            cap_restart(300, "waiting: no copy showed the HUD yet; trying again (the HUD must be on screen)");
         }
     }
     std::string ui_status{"not measured yet"};
@@ -543,9 +569,11 @@ struct AvatarRenderer::Impl {
     ID3D12QueryHeap* query_heap{};
     ID3D12Resource* query_readback{};
     int probe_counter{0};
+    static constexpr float kTightMargin = 0.02f;
     struct ProbeSample {
-        uint64_t total, natural, flipped;
+        uint64_t total, natural, flipped, tight;
     };
+    bool tight_margin{true}; // see render_to
     std::vector<ProbeSample> probe_samples;
     int depth_mode{0}; // 0 natural, 1 flipped direction, 2 off (unusable)
     ID3D12Resource* probed_depth{};
@@ -557,7 +585,7 @@ struct AvatarRenderer::Impl {
     void evaluate_probe(const ProbeSample& p, bool with_depth) {
         last_pixels = p.total;
         empty_probes = p.total == 0 ? empty_probes + 1 : 0;
-        char buf[256];
+        char buf[400];
         if (!with_depth) {
             std::snprintf(buf, sizeof buf, "avatar covers %llu pixels (scenery check off)", (unsigned long long)p.total);
             check_status = buf;
@@ -567,11 +595,12 @@ struct AvatarRenderer::Impl {
             probe_samples.push_back(p);
             if (probe_samples.size() > 16) probe_samples.erase(probe_samples.begin());
         }
-        uint64_t t = 0, a = 0, b = 0;
+        uint64_t t = 0, a = 0, b = 0, ti = 0;
         for (const auto& s : probe_samples) {
             t += s.total;
             a += s.natural;
             b += s.flipped;
+            ti += s.tight;
         }
         const double va = t ? (double)a / (double)t : 1.0, vb = t ? (double)b / (double)t : 0.0;
         const size_t n = probe_samples.size();
@@ -586,9 +615,19 @@ struct AvatarRenderer::Impl {
                 depth_mode = 2;
             }
         }
+        // tight margin: keep it unless it hides more than half of what the loose margin leaves visible
+        const uint64_t cur = depth_mode == 1 ? b : a;
+        double vt = cur ? (double)ti / (double)cur : 1.0;
+        if (n >= 4 && depth_mode != 2) {
+            if (tight_margin && vt < 0.5) tight_margin = false;
+            else if (!tight_margin && vt > 0.7) tight_margin = true;
+        }
         static const char* names[] = {"on", "on (other depth direction)", "OFF: the game's depth buffer hid the whole avatar"};
-        std::snprintf(buf, sizeof buf, "avatar covers %llu pixels; visible with game depth %.0f%%, other direction %.0f%%; scenery check %s",
-                      (unsigned long long)p.total, va * 100.0, vb * 100.0, names[depth_mode]);
+        std::snprintf(buf, sizeof buf,
+                      "avatar covers %llu pixels; visible with game depth %.0f%%, other direction %.0f%%; scenery check %s; "
+                      "close objects (weapon on the back) %s (tight margin leaves %.0f%%)",
+                      (unsigned long long)p.total, va * 100.0, vb * 100.0, names[depth_mode],
+                      tight_margin ? "drawn in front of the avatar" : "NOT in front: the hidden hunter seems to be in the game's depth", vt * 100.0);
         check_status = buf;
     }
     Frame frames[kFrames];
@@ -883,8 +922,10 @@ struct AvatarRenderer::Impl {
         if (slot < 0 || slot >= uicap::kSlots || slot != cap_slot) return; // measured with an earlier choice
         if (!cap_selected) {
             cap_sum[slot] += frac;
-            if (++cap_n[slot] >= 3) cap_next_slot();
-            if (!cap_selected) cap_status = "searching for the picture before the HUD (copy " + std::to_string(cap_slot) + ")";
+            if (++cap_n[slot] >= 2) cap_next_slot();
+            if (!cap_selected && cap_wait == 0)
+                cap_status = "searching for the picture before the HUD (pass " + std::to_string(cap_slot) + " of " +
+                             std::to_string(cap_max_boundaries) + ")";
             return;
         }
         ui_samples.push_back(frac);
@@ -892,12 +933,13 @@ struct AvatarRenderer::Impl {
         double avg = 0;
         for (double v : ui_samples) avg += v;
         avg /= (double)ui_samples.size();
-        if (ui_samples.size() >= 4 && avg > 0.45) {
-            cap_restart(0, "the copy stopped matching the screen; searching again");
+        if (ui_samples.size() >= 6 && avg > 0.9) {
+            cap_bad[cap_slot] = true;
+            cap_restart(0, "the chosen copy stopped matching the screen; searching again");
             return;
         }
         char b[120];
-        std::snprintf(b, sizeof b, "on, screen copy before the HUD (copy #%d, %.0f%% of the screen is UI)", cap_slot, frac * 100.0);
+        std::snprintf(b, sizeof b, "on, screen copy before the HUD (pass %d, %.0f%% of the screen is UI)", cap_slot, frac * 100.0);
         cap_status = b;
     }
 
@@ -1154,9 +1196,9 @@ struct AvatarRenderer::Impl {
         {
             D3D12_QUERY_HEAP_DESC qd{};
             qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
-            qd.Count = kFrames * 4;
+            qd.Count = kFrames * 5;
             if (FAILED(device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&query_heap))) query_heap = nullptr;
-            query_readback = create_buffer(device, kFrames * 4 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            query_readback = create_buffer(device, kFrames * 5 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         }
         ring = create_buffer(device, kUploadRingSize * kFrames, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         if (!ring) {
@@ -1453,6 +1495,7 @@ void AvatarRenderer::on_device_reset() {
     m->ui_sc_checked = nullptr;
     uicap::reset();
     m->cap_restart(0, "looking for the picture before the HUD (after a resize)");
+    for (bool& b : m->cap_bad) b = false;
 }
 
 void AvatarRenderer::clear_model() {
@@ -1584,13 +1627,10 @@ void AvatarRenderer::begin_present(bool ui_capture) {
     s.cur_capture = nullptr;
     s.cur_capture_bb = nullptr;
     if (!s.device_ok || !s.swapchain || !s.cmd) return;
-    if (ui_capture) {
-        uicap::install(s.cmd);
-        uicap::add_own_list(s.cmd);
-        if (s.lum_cmd) uicap::add_own_list(s.lum_cmd);
-    }
-    uicap::set_enabled(ui_capture);
-    if (!ui_capture) return;
+    // the hooks also pair the game's frames with the mod's frame data, so they are installed either way
+    uicap::install(s.cmd);
+    uicap::add_own_list(s.cmd);
+    if (s.lum_cmd) uicap::add_own_list(s.lum_cmd);
     uicap::next_present();
     if (++s.cap_check % 60 == 1) {
         DXGI_SWAP_CHAIN_DESC scd{};
@@ -1606,24 +1646,33 @@ void AvatarRenderer::begin_present(bool ui_capture) {
             uicap::set_buffers(bufs);
         }
     }
-    if (s.cap_wait > 0) {
-        --s.cap_wait;
-        uicap::set_only_slot(s.cap_selected ? s.cap_slot : -1);
+    uicap::set_enabled(ui_capture);
+    if (!ui_capture) {
+        uicap::set_only_slot(-1);
         return;
     }
-    uicap::set_only_slot(s.cap_selected ? s.cap_slot : -1);
+    if (s.cap_wait > 0) {
+        --s.cap_wait;
+        uicap::set_only_slot(-1);
+        return;
+    }
+    uicap::set_only_slot(s.cap_slot);
     ID3D12Resource* bb = nullptr;
     if (FAILED(s.swapchain->GetBuffer(s.swapchain->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb)) || !bb) return;
     s.cur_capture = uicap::take_capture(s.device, bb, s.cap_slot, s.cap_boundaries);
     s.cur_capture_bb = bb;
     bb->Release(); // only compared
+    s.cap_max_boundaries = std::max(s.cap_max_boundaries, std::min(s.cap_boundaries, uicap::kSlots));
     if (s.cur_capture) {
         s.cap_missing = 0;
-    } else if (++s.cap_missing > 30) {
-        if (s.cap_selected)
+    } else if (++s.cap_missing > 20) {
+        if (s.cap_selected) {
             s.cap_restart(0, "the copy is no longer made; searching again");
-        else
+        } else if (s.cap_max_boundaries == 0) {
+            s.cap_restart(600, "off: the game did not draw into the screen buffer in a way the mod could copy (" + uicap::status() + ")");
+        } else {
             s.cap_next_slot(); // the game has fewer passes than this
+        }
     }
 }
 
@@ -1777,7 +1826,8 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     if (!f.ui_mask) {
         s.ui_status = "off (setting)";
     } else if (capture || !f.scene_output) {
-        s.ui_status = s.cap_status + " [" + uicap::status() + "; " + std::to_string(s.cap_boundaries) + " passes on the screen buffer]";
+        s.ui_status = s.cap_status + " [" + uicap::status() + "; " + std::to_string(s.cap_boundaries) + " passes on the screen buffer" +
+                      (s.cap_table.empty() ? std::string{} : "; last search, share of the screen differing per pass: " + s.cap_table) + "]";
     } else if (f.scene_output == s.ui_rejected) {
         // keep the rejection message
     } else if (unorm_view_for(f.scene_output->GetDesc().Format) == DXGI_FORMAT_UNKNOWN ||
@@ -1795,19 +1845,20 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     if ((fr.probes > 0 || s.ui_probe_pending[s.frame_index]) && s.query_readback) {
         uint64_t* q = nullptr;
-        const SIZE_T off = (SIZE_T)s.frame_index * 4 * sizeof(uint64_t);
-        D3D12_RANGE rr{off, off + 4 * sizeof(uint64_t)};
+        const SIZE_T off = (SIZE_T)s.frame_index * 5 * sizeof(uint64_t);
+        D3D12_RANGE rr{off, off + 5 * sizeof(uint64_t)};
         if (SUCCEEDED(s.query_readback->Map(0, &rr, (void**)&q)) && q) {
-            const uint64_t* v = q + (size_t)s.frame_index * 4;
+            const uint64_t* v = q + (size_t)s.frame_index * 5;
             if (fr.probes > 0) {
-                Impl::ProbeSample ps{v[0], fr.probes == 3 ? v[1] : v[0], fr.probes == 3 ? v[2] : 0};
-                s.evaluate_probe(ps, fr.probes == 3);
+                const bool wd = fr.probes == 4;
+                Impl::ProbeSample ps{v[0], wd ? v[1] : v[0], wd ? v[2] : 0, wd ? v[3] : 0};
+                s.evaluate_probe(ps, wd);
             }
             if (s.ui_probe_pending[s.frame_index]) {
                 if (s.ui_probe_slot[s.frame_index] >= 0)
-                    s.evaluate_capture(s.ui_probe_slot[s.frame_index], v[3]);
+                    s.evaluate_capture(s.ui_probe_slot[s.frame_index], v[4]);
                 else
-                    s.evaluate_ui(v[3]);
+                    s.evaluate_ui(v[4]);
             }
             D3D12_RANGE none{0, 0};
             s.query_readback->Unmap(0, &none);
@@ -1852,13 +1903,17 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     const bool depth_usable = f.occlusion && s.bound_scene_depth;
     fc.flags[0] = (depth_usable && s.depth_mode != 2) ? 1.0f : 0.0f;
-    fc.flags[1] = f.occlusion_margin;
+    // Surfaces just in front of the avatar (the weapon on the hunter's back) hide it with a tight margin. Only if
+    // the hidden hunter still is in the game's depth (it would then hide most of the avatar) is a loose one used.
+    const float tight_tol = 0.003f + f.depth_bias * 2.0f;
+    const float loose_tol = 0.01f + f.depth_bias * 10.0f;
+    fc.flags[1] = s.tight_margin ? Impl::kTightMargin : f.occlusion_margin;
     fc.depth_mode[0] = s.depth_mode == 1 ? 1.0f : 0.0f;
     fc.depth_mode[2] = f.proj_p10;
     fc.depth_mode[3] = f.proj_p14;
     fc.depth_mode[1] = 0.07f; // UI mask threshold
     fc.flags[2] = (is_srgb_format(s.bb_format) || s.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 0.0f : 1.0f;
-    fc.flags[3] = 0.01f + f.depth_bias * 10.0f;
+    fc.flags[3] = s.tight_margin ? tight_tol : loose_tol;
     const bool game_light = f.game_light && s.ensure_env_targets() && s.get_env_pso();
     fc.sun[0] = f.sun_color.x;
     fc.sun[1] = f.sun_color.y;
@@ -1877,12 +1932,20 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     // depth self-check constants: 0 = no game depth, 1 = game depth as is, 2 = other depth direction
     const bool probe = s.query_heap && s.query_readback && (++s.probe_counter % 15) == 0;
-    const int probe_count = probe ? (depth_usable ? 3 : 1) : 0;
-    D3D12_GPU_VIRTUAL_ADDRESS probe_cb[3]{};
+    const int probe_count = probe ? (depth_usable ? 4 : 1) : 0;
+    D3D12_GPU_VIRTUAL_ADDRESS probe_cb[4]{};
     for (int i = 0; i < probe_count; ++i) {
         FrameConstants pc = fc;
         pc.flags[0] = i == 0 ? 0.0f : 1.0f;
         pc.depth_mode[0] = i == 2 ? 1.0f : 0.0f;
+        if (i == 3) { // the depth direction in use, with the tight margin
+            pc.depth_mode[0] = s.depth_mode == 1 ? 1.0f : 0.0f;
+            pc.flags[1] = Impl::kTightMargin;
+            pc.flags[3] = tight_tol;
+        } else {
+            pc.flags[1] = f.occlusion_margin;
+            pc.flags[3] = loose_tol;
+        }
         probe_cb[i] = s.ring_alloc(&pc, sizeof(pc));
         if (!probe_cb[i]) {
             s.cmd->Close();
@@ -2056,7 +2119,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
 
     // depth self-check (invisible: no color writes), then clear our depth for the real draw
     if (probe_count > 0) {
-        const UINT q0 = (UINT)s.frame_index * 4;
+        const UINT q0 = (UINT)s.frame_index * 5;
         for (int i = 0; i < probe_count; ++i) {
             s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
             s.cmd->SetGraphicsRootConstantBufferView(0, probe_cb[i]);
@@ -2073,7 +2136,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     // UI mask: stencil 1 where the game's UI is (the avatar's pipelines only draw where stencil is 0). While the
     // copies are still being tried, the mask is only measured, not used.
     const bool cap_searching = capture != nullptr && !s.cap_selected;
-    if (ui_active && (!cap_searching || probe)) {
+    if (ui_active) {
         s.cmd->SetPipelineState(s.mask_pso);
         D3D12_GPU_DESCRIPTOR_HANDLE ut = s.srv_heap->GetGPUDescriptorHandleForHeapStart();
         ut.ptr += (UINT64)(s.ui_slot + (uint32_t)s.frame_index * 5) * s.srv_inc;
@@ -2083,8 +2146,8 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         }
         s.cmd->SetGraphicsRootDescriptorTable(3, ut);
         s.cmd->OMSetStencilRef(1);
-        const bool measure = probe; // same cadence as the depth self-check
-        const UINT qi = (UINT)s.frame_index * 4 + 3;
+        const bool measure = probe || cap_searching; // while searching: every frame
+        const UINT qi = (UINT)s.frame_index * 5 + 4;
         if (measure) s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi);
         s.cmd->DrawInstanced(3, 1, 0, 0);
         if (measure) {

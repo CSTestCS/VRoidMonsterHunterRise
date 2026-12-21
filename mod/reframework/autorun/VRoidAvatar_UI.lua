@@ -182,7 +182,7 @@ re.on_draw_ui(function()
         checkbox("Flip triangle winding", "flip_winding", "Turn on if the avatar looks inside-out")
         local changed, v = imgui.slider_int("Frame delay", settings.latency_frames, 0, 3)
         if changed then settings.latency_frames = v; save() end
-        if imgui.is_item_hovered() then imgui.set_tooltip("Increase if the avatar trails behind or ahead of the camera") end
+        if imgui.is_item_hovered() then imgui.set_tooltip("0 = automatic (the mod matches its frames to the game's). Increase only if the avatar runs ahead of the camera") end
         local c2, b = imgui.drag_float("Depth bias", settings.depth_bias, 0.0001, 0.0, 0.05)
         if c2 then settings.depth_bias = b; save() end
         imgui.tree_pop()

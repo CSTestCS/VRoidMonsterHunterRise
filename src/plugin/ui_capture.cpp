@@ -22,8 +22,8 @@ struct Buf {
     std::atomic<unsigned> window{0};             // stamp of the frame being counted
     std::atomic<unsigned> own_stamp{~0u};        // stamp of the mod's own last drawing into it
     std::atomic<bool> ignored{false};            // the current use is an overlay after the mod's drawing
-    std::atomic<unsigned> copied{0};             // bit k: a copy was recorded at boundary k
-    std::atomic<ID3D12Resource*> cap[kSlots]{};  // copies, owned here, rest in COPY_DEST
+    std::atomic<int> copied{-1};                 // the boundary the copy was taken at in this frame (-1: none)
+    std::atomic<ID3D12Resource*> cap{nullptr};   // the copy, owned here, rests in COPY_DEST
 };
 Buf g_buf[kMaxBuf];
 
@@ -35,7 +35,11 @@ PFN_OMSetRenderTargets g_orig_omset = nullptr;
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_installed{false};
 std::atomic<int> g_only{-1};
-int g_trim_in{-1}; // render thread: presents until the copies of the other slots are released
+// frame pairing: the newest frame the game thread had handed over when the game started recording its next frame
+std::atomic<uint64_t> g_latest_push{0};
+std::atomic<uint64_t> g_tag{0};
+std::atomic<bool> g_tag_pending{false};
+std::atomic<void*> g_overlay_list{nullptr};
 std::atomic<void*> g_own[4]{};
 std::atomic<unsigned long long> g_starts{0};   // frames started on a screen buffer (barrier out of PRESENT)
 std::atomic<unsigned long long> g_rt{0};       // screen buffer moved to render target
@@ -68,22 +72,44 @@ int find_buf(ID3D12Resource* r) {
 // A pass boundary in `self` while buffer b is a render target there: copy it (it is in RENDER_TARGET now).
 void boundary(ID3D12GraphicsCommandList* self, Buf& b) {
     const int k = b.boundaries.fetch_add(1);
-    if (k >= kSlots) return;
-    const int only = g_only.load(std::memory_order_relaxed);
-    if (only >= 0 && only != k) return;
+    if (k >= kSlots || k != g_only.load(std::memory_order_relaxed)) return;
     ID3D12Resource* src = b.res.load();
-    ID3D12Resource* dst = b.cap[k].load();
+    ID3D12Resource* dst = b.cap.load();
     if (src == nullptr || dst == nullptr) return;
     const D3D12_RESOURCE_BARRIER b0 = transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const D3D12_RESOURCE_BARRIER b1 = transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g_orig_barrier(self, 1, &b0); // the original: our own hook must not see these
     self->CopyResource(dst, src);
     g_orig_barrier(self, 1, &b1);
-    b.copied.fetch_or(1u << k);
+    b.copied = k;
     g_copies.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The first command the game records after a present belongs to the frame it renders next (not to an overlay).
+void maybe_tag(void* self) {
+    if (!g_tag_pending.load(std::memory_order_relaxed) || is_own(self) || self == g_overlay_list.load(std::memory_order_relaxed)) return;
+    if (g_tag_pending.exchange(false)) g_tag = g_latest_push.load();
+}
+
 void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, const D3D12_RESOURCE_BARRIER* bs) {
+    if (bs != nullptr && g_installed.load(std::memory_order_relaxed)) {
+        // an overlay drawn after the mod (REFramework's menu) starts with a screen buffer leaving PRESENT
+        bool overlay = false;
+        for (UINT i = 0; i < n; ++i)
+            if (bs[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && bs[i].Transition.StateBefore == D3D12_RESOURCE_STATE_PRESENT &&
+                find_buf(bs[i].Transition.pResource) >= 0) {
+                const int bi = find_buf(bs[i].Transition.pResource);
+                if (g_present.load() == g_buf[bi].own_stamp.load()) overlay = true;
+            }
+        if (overlay) g_overlay_list = self;
+        maybe_tag(self);
+        if (is_own(self))
+            for (UINT i = 0; i < n; ++i)
+                if (bs[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                    const int bi = find_buf(bs[i].Transition.pResource);
+                    if (bi >= 0) g_buf[bi].own_stamp = g_present.load();
+                }
+    }
     if (g_enabled.load(std::memory_order_relaxed) && bs != nullptr) {
         const bool own = is_own(self);
         for (UINT i = 0; i < n; ++i) {
@@ -93,10 +119,7 @@ void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, con
             if (bi < 0) continue;
             Buf& b = g_buf[bi];
             const unsigned now = g_present.load();
-            if (own) {
-                b.own_stamp = now;
-                continue;
-            }
+            if (own) continue;
             if (x.Transition.StateBefore == D3D12_RESOURCE_STATE_PRESENT) {
                 g_starts.fetch_add(1, std::memory_order_relaxed);
                 b.active_list = nullptr;
@@ -104,7 +127,7 @@ void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, con
                 if (!b.ignored && b.window.load() != now) {
                     b.window = now; // the game's next frame on this buffer
                     b.boundaries = 0;
-                    b.copied = 0;
+                    b.copied = -1;
                 }
             }
             if (b.ignored.load()) continue;
@@ -124,6 +147,7 @@ void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, con
 
 void STDMETHODCALLTYPE hook_omset(ID3D12GraphicsCommandList* self, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
                                   const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
+    if (g_installed.load(std::memory_order_relaxed)) maybe_tag(self);
     if (g_enabled.load(std::memory_order_relaxed) && !is_own(self)) {
         for (auto& b : g_buf)
             if (b.active_list.load(std::memory_order_relaxed) == self) {
@@ -186,16 +210,21 @@ void set_buffers(const std::vector<ID3D12Resource*>& buffers) {
         if (g_buf[i].res.load() == want) continue;
         g_buf[i].active_list = nullptr;
         g_buf[i].boundaries = 0;
-        g_buf[i].copied = 0;
+        g_buf[i].copied = -1;
         g_buf[i].res = want;
     }
 }
 
-void next_present() { g_present.fetch_add(1); }
-
-void set_only_slot(int slot) {
-    if (g_only.exchange(slot) != slot && slot >= 0) g_trim_in = 30; // after the game's lists using them have run
+void next_present() {
+    g_present.fetch_add(1);
+    g_overlay_list = nullptr;
+    g_tag_pending = true;
 }
+
+void note_frame(uint64_t id) { g_latest_push = id; }
+uint64_t frame_tag() { return g_tag.load(); }
+
+void set_only_slot(int slot) { g_only = slot; }
 
 ID3D12Resource* take_capture(ID3D12Device* dev, ID3D12Resource* bb, int slot, int& boundaries) {
     boundaries = 0;
@@ -203,19 +232,13 @@ ID3D12Resource* take_capture(ID3D12Device* dev, ID3D12Resource* bb, int slot, in
     if (bi < 0) return nullptr;
     Buf& b = g_buf[bi];
     boundaries = b.boundaries.load();
-    const unsigned copied = b.copied.exchange(0);
-    if (g_trim_in > 0 && --g_trim_in == 0) {
-        const int only = g_only.load();
-        for (auto& x : g_buf)
-            for (int k = 0; k < kSlots; ++k)
-                if (k != only)
-                    if (ID3D12Resource* r = x.cap[k].exchange(nullptr)) r->Release();
-    }
+    const int copied = b.copied.exchange(-1);
     const auto bd = bb->GetDesc();
-    for (int k = 0; k < kSlots; ++k) {
-        ID3D12Resource* c = b.cap[k].load();
-        if (c != nullptr) continue;
-        if (g_only.load() >= 0 && g_only.load() != k) continue; // not needed
+    ID3D12Resource* c = b.cap.load();
+    if (c != nullptr) {
+        const auto cd = c->GetDesc();
+        if (cd.Width != bd.Width || cd.Height != bd.Height || cd.Format != bd.Format) return nullptr; // until reset()
+    } else if (g_only.load() >= 0) {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd{};
@@ -229,13 +252,10 @@ ID3D12Resource* take_capture(ID3D12Device* dev, ID3D12Resource* bb, int slot, in
         ID3D12Resource* r = nullptr;
         if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                    __uuidof(ID3D12Resource), (void**)&r)))
-            b.cap[k] = r;
+            b.cap = r;
+        return nullptr;
     }
-    if (slot < 0 || slot >= kSlots || (copied & (1u << slot)) == 0) return nullptr;
-    ID3D12Resource* c = b.cap[slot].load();
-    if (c == nullptr) return nullptr;
-    const auto cd = c->GetDesc();
-    if (cd.Width != bd.Width || cd.Height != bd.Height || cd.Format != bd.Format) return nullptr;
+    if (slot < 0 || copied != slot) return nullptr;
     return c;
 }
 
@@ -244,9 +264,8 @@ void reset() {
         b.res = nullptr;
         b.active_list = nullptr;
         b.boundaries = 0;
-        b.copied = 0;
-        for (auto& c : b.cap)
-            if (ID3D12Resource* r = c.exchange(nullptr)) r->Release();
+        b.copied = -1;
+        if (ID3D12Resource* r = b.cap.exchange(nullptr)) r->Release();
     }
 }
 

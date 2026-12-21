@@ -86,9 +86,9 @@ Also useful:
 * HUD / name tags drawn behind the avatar -> "Game UI in front of the avatar" (Display) must be on;
   the menu line "UI in front" says whether it works. With HDR output it is not available.
   The game keeps no picture without its HUD, so the mod copies the screen itself while the game
-  draws it, and picks the copy taken just before the HUD. The first few seconds after loading it
-  searches ("searching for the picture before the HUD"); it reads "on, screen copy before the HUD"
-  when it works. It needs the HUD on screen to find it. If it says anything else, please send
+  draws it, and picks the copy taken just before the HUD (it tries each of the game's drawing
+  passes in turn). The first few seconds after loading it searches ("searching for the picture
+  before the HUD"); it reads "on, screen copy before the HUD" when it works. It needs the HUD on screen to find it. If it says anything else, please send
   status.json ("ui_layering" says what the mod saw).
 * Black screen after loading into a quest -> since v1.3.1 the mod waits until the game's picture
   is back (menu line "Game picture"); the hunter is shown and the avatar not drawn until then.
@@ -96,9 +96,14 @@ Also useful:
   the camera, and the scenery check compares real distances). If parts still vanish near walls,
   try "Hidden behind scenery" off to see whether the scenery check is the cause.
 * Weapon hidden together with the hunter -> Hunter > "Show the hunter's weapon".
+* Weapon on the back drawn behind the avatar, or sliding in and out of it when the camera turns
+  -> fixed in v1.4.4. The avatar is drawn with the frame data of the picture the game is showing
+  (status.json "frame_pairing"), and objects just in front of the avatar now hide it (menu line
+  "Avatar on screen" says "close objects ... drawn in front of the avatar").
 * Avatar the wrong size or floating after loading into a quest -> make sure Size is 1.0 and
   Height offset 0; the avatar follows the game's camera automatically since v1.3.0.
-* Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay".
+* Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay" (0 = automatic;
+  each step draws one frame older on top of that).
 * A limb bends the wrong way -> open hunter_skeleton.txt and correct the bone in bone_map.json
   (same folder), e.g.  { "leftLowerArm": "L_Arm_02" }, then press "Reload avatar".
   MH Rise names: Waist_00 (hips), Spine_00/01, Neck_00, Head_00, L_Arm_00 (shoulder),
