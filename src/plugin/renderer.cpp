@@ -472,6 +472,7 @@ struct AvatarRenderer::Impl {
     // HUD capture (ui_capture.hpp): this frame's copy of the screen from before the HUD pass
     ID3D12Resource* cur_capture{};
     ID3D12Resource* cur_capture_bb{};
+    int cur_capture_slot{-1};
     // Which pass boundary's copy is the picture before the HUD: found by trying them one after the other (search),
     // then kept and re-checked.
     int cap_slot{0};
@@ -483,6 +484,10 @@ struct AvatarRenderer::Impl {
     uint32_t cap_check{0};
     double cap_sum[uicap::kSlots]{};
     int cap_n[uicap::kSlots]{};
+    double cap_av_sum[uicap::kSlots]{};  // share of the avatar the copy would hide
+    double cap_in_sum[uicap::kSlots]{};  // share of the differing pixels that are inside the avatar
+    int cap_av_n[uicap::kSlots]{};
+    std::vector<std::pair<double, double>> av_samples;
     bool cap_bad[uicap::kSlots]{};       // chosen once and found wrong later: skipped
     int ui_probe_slot[kFrames]{};        // the slot whose copy the frame's UI measurement used (-1: not a copy)
     std::string cap_status{"looking for the picture before the HUD"};
@@ -494,8 +499,9 @@ struct AvatarRenderer::Impl {
         cap_missing = 0;
         cap_wait = wait;
         cap_max_boundaries = 0;
-        for (int k = 0; k < uicap::kSlots; ++k) cap_sum[k] = 0, cap_n[k] = 0;
+        for (int k = 0; k < uicap::kSlots; ++k) cap_sum[k] = 0, cap_n[k] = 0, cap_av_sum[k] = 0, cap_in_sum[k] = 0, cap_av_n[k] = 0;
         ui_samples.clear();
+        av_samples.clear();
         cap_status = why;
     }
     void cap_next_slot() {
@@ -513,13 +519,19 @@ struct AvatarRenderer::Impl {
         const int n = std::min(uicap::kSlots, std::max(cap_max_boundaries, 1));
         double a[uicap::kSlots];
         bool have[uicap::kSlots];
+        bool stale[uicap::kSlots];
         cap_table.clear();
         for (int k = 0; k < n; ++k) {
             have[k] = cap_n[k] > 0;
             a[k] = have[k] ? cap_sum[k] / cap_n[k] : 0.0;
-            char b[32];
-            if (have[k]) std::snprintf(b, sizeof b, "%s#%d %.1f%%", cap_table.empty() ? "" : ", ", k, a[k] * 100.0);
-            else std::snprintf(b, sizeof b, "%s#%d -", cap_table.empty() ? "" : ", ", k);
+            const double av = cap_av_n[k] ? cap_av_sum[k] / cap_av_n[k] : -1.0;
+            const double in = cap_av_n[k] ? cap_in_sum[k] / cap_av_n[k] : 0.0;
+            stale[k] = av >= 0 && looks_stale(av, in);
+            char b[64];
+            if (!have[k]) std::snprintf(b, sizeof b, "%s#%d -", cap_table.empty() ? "" : ", ", k);
+            else if (av < 0) std::snprintf(b, sizeof b, "%s#%d %.1f%%", cap_table.empty() ? "" : ", ", k, a[k] * 100.0);
+            else std::snprintf(b, sizeof b, "%s#%d %.1f%% (avatar %.0f%%)%s", cap_table.empty() ? "" : ", ", k, a[k] * 100.0, av * 100.0,
+                               stale[k] ? " old frame" : "");
             cap_table += b;
         }
         int best = -1;
@@ -529,7 +541,7 @@ struct AvatarRenderer::Impl {
         for (int k = n - 1; k >= 0; --k) {
             if (!have[k]) continue;
             const bool ok_here = ok_after && (!have_next || a[k] + 0.005 + 0.15 * a[k] >= next);
-            if (ok_here && !cap_bad[k] && a[k] > 0.002 && a[k] < 0.9) best = k;
+            if (ok_here && !cap_bad[k] && !stale[k] && a[k] > 0.002 && a[k] < 0.9) best = k;
             ok_after = ok_here;
             next = a[k];
             have_next = true;
@@ -543,7 +555,9 @@ struct AvatarRenderer::Impl {
         } else if (cap_table.find('%') == std::string::npos) {
             cap_restart(600, "off: no copy of the screen could be taken (" + uicap::status() + ")");
         } else {
-            cap_restart(300, "waiting: no copy showed the HUD yet; trying again (the HUD must be on screen)");
+            cap_restart(300, cap_table.find("old frame") != std::string::npos
+                                 ? "waiting: the usable copies held an earlier frame (they would hide the avatar); trying again"
+                                 : "waiting: no copy showed the HUD yet; trying again (the HUD must be on screen)");
         }
     }
     std::string ui_status{"not measured yet"};
@@ -570,10 +584,15 @@ struct AvatarRenderer::Impl {
     ID3D12Resource* query_readback{};
     int probe_counter{0};
     static constexpr float kTightMargin = 0.02f;
+    // occlusion queries per frame: 0-3 depth self-check, 4 UI mask, 5 UI mask inside the avatar, 6 avatar pixels
+    static constexpr int kQueries = 7;
+    bool ui_av_pending[kFrames]{};
+    ID3D12PipelineState* avmask_pso{};
     struct ProbeSample {
         uint64_t total, natural, flipped, tight;
     };
     bool tight_margin{true}; // see render_to
+    uint64_t last_visible{0};
     std::vector<ProbeSample> probe_samples;
     int depth_mode{0}; // 0 natural, 1 flipped direction, 2 off (unusable)
     ID3D12Resource* probed_depth{};
@@ -584,6 +603,7 @@ struct AvatarRenderer::Impl {
 
     void evaluate_probe(const ProbeSample& p, bool with_depth) {
         last_pixels = p.total;
+        if (!with_depth) last_visible = p.total;
         empty_probes = p.total == 0 ? empty_probes + 1 : 0;
         char buf[400];
         if (!with_depth) {
@@ -617,6 +637,8 @@ struct AvatarRenderer::Impl {
         }
         // tight margin: keep it unless it hides more than half of what the loose margin leaves visible
         const uint64_t cur = depth_mode == 1 ? b : a;
+        // avatar pixels that pass the scenery check, without the UI mask (for checking the UI copy)
+        last_visible = depth_mode == 2 ? p.total : (tight_margin ? p.tight : (depth_mode == 1 ? p.flipped : p.natural));
         double vt = cur ? (double)ti / (double)cur : 1.0;
         if (n >= 4 && depth_mode != 2) {
             if (tight_margin && vt < 0.5) tight_margin = false;
@@ -738,6 +760,7 @@ struct AvatarRenderer::Impl {
         safe_release(env_pso);
         safe_release(mask_ps_blob);
         safe_release(mask_pso);
+        safe_release(avmask_pso);
         mask_pso_failed = false;
         for (auto& f : frames) safe_release(f.alloc);
         safe_release(cmd);
@@ -881,7 +904,14 @@ struct AvatarRenderer::Impl {
             mask_pso = nullptr;
             mask_pso_failed = true;
             ui_status = "off (UI mask pipeline creation failed)";
+            return nullptr;
         }
+        // the same test, counted only where the avatar was drawn (stencil bit 2), writing nothing
+        ds.StencilReadMask = 2;
+        ds.StencilWriteMask = 0;
+        ds.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+        ds.BackFace = ds.FrontFace;
+        if (FAILED(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&avmask_pso))) avmask_pso = nullptr;
         return mask_pso;
     }
 
@@ -916,13 +946,25 @@ struct AvatarRenderer::Impl {
         }
     }
 
-    void evaluate_capture(int slot, uint64_t ui_pixels) {
+    // A copy that still holds an earlier finished frame (with the avatar drawn into it): it differs from the new
+    // frame mostly inside the avatar. (A HUD panel over the avatar differs inside it too, but mostly elsewhere.)
+    static bool looks_stale(double av_frac, double inside_share) { return av_frac > 0.3 && inside_share > 0.6; }
+
+    void evaluate_capture(int slot, uint64_t ui_pixels, bool have_av, uint64_t av_diff, uint64_t av_pixels) {
         const double screen = (double)std::max<uint64_t>((uint64_t)bb_w * bb_h, 1);
         const double frac = (double)ui_pixels / screen;
         if (slot < 0 || slot >= uicap::kSlots || slot != cap_slot) return; // measured with an earlier choice
+        const bool av_ok = have_av && av_pixels >= 300;
+        const double av_frac = av_ok ? (double)av_diff / (double)av_pixels : 0.0;
+        const double inside = av_ok && ui_pixels > 0 ? std::min(1.0, (double)av_diff / (double)ui_pixels) : 0.0;
         if (!cap_selected) {
             cap_sum[slot] += frac;
-            if (++cap_n[slot] >= 2) cap_next_slot();
+            if (av_ok) {
+                cap_av_sum[slot] += av_frac;
+                cap_in_sum[slot] += inside;
+                ++cap_av_n[slot];
+            }
+            if (++cap_n[slot] >= 3) cap_next_slot();
             if (!cap_selected && cap_wait == 0)
                 cap_status = "searching for the picture before the HUD (pass " + std::to_string(cap_slot) + " of " +
                              std::to_string(cap_max_boundaries) + ")";
@@ -930,16 +972,31 @@ struct AvatarRenderer::Impl {
         }
         ui_samples.push_back(frac);
         if (ui_samples.size() > 6) ui_samples.erase(ui_samples.begin());
+        if (av_ok) {
+            av_samples.push_back({looks_stale(av_frac, inside) ? 1.0 : 0.0, av_frac});
+            if (av_samples.size() > 6) av_samples.erase(av_samples.begin());
+        }
         double avg = 0;
         for (double v : ui_samples) avg += v;
         avg /= (double)ui_samples.size();
+        double aa = 0, ai = 0;
+        for (const auto& v : av_samples) aa += v.first, ai += v.second;
+        if (!av_samples.empty()) aa /= (double)av_samples.size(), ai /= (double)av_samples.size();
         if (ui_samples.size() >= 6 && avg > 0.9) {
             cap_bad[cap_slot] = true;
             cap_restart(0, "the chosen copy stopped matching the screen; searching again");
             return;
         }
-        char b[120];
-        std::snprintf(b, sizeof b, "on, screen copy before the HUD (pass %d, %.0f%% of the screen is UI)", cap_slot, frac * 100.0);
+        // An old frame in the copy hides the avatar every other frame (the next copy then holds a frame without it):
+        // 2 of the last 6 checks are enough. A copy taken before the HUD does not look like this.
+        if (av_samples.size() >= 6 && aa >= 0.3) {
+            cap_bad[cap_slot] = true;
+            cap_restart(0, "the chosen copy held an earlier frame (it would hide the avatar); searching again");
+            return;
+        }
+        char b[160];
+        std::snprintf(b, sizeof b, "on, screen copy before the HUD (pass %d, %.0f%% of the screen is UI, %.0f%% of the avatar under UI)",
+                      cap_slot, frac * 100.0, av_ok ? av_frac * 100.0 : 0.0);
         cap_status = b;
     }
 
@@ -1159,8 +1216,9 @@ struct AvatarRenderer::Impl {
         // stencil 1 = game UI on this pixel (see ps_uimask): the avatar is not drawn there
         d.DepthStencilState.StencilEnable = TRUE;
         d.DepthStencilState.StencilReadMask = 1;
-        d.DepthStencilState.StencilWriteMask = 0;
-        d.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+        // stencil 2: the avatar was drawn on this pixel (written with stencil ref 2; used to check the UI copy)
+        d.DepthStencilState.StencilWriteMask = 2;
+        d.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_EQUAL};
         d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
 
         ID3D12PipelineState* p = nullptr;
@@ -1196,9 +1254,9 @@ struct AvatarRenderer::Impl {
         {
             D3D12_QUERY_HEAP_DESC qd{};
             qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
-            qd.Count = kFrames * 5;
+            qd.Count = kFrames * kQueries;
             if (FAILED(device->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&query_heap))) query_heap = nullptr;
-            query_readback = create_buffer(device, kFrames * 5 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            query_readback = create_buffer(device, kFrames * kQueries * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         }
         ring = create_buffer(device, kUploadRingSize * kFrames, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         if (!ring) {
@@ -1660,6 +1718,7 @@ void AvatarRenderer::begin_present(bool ui_capture) {
     ID3D12Resource* bb = nullptr;
     if (FAILED(s.swapchain->GetBuffer(s.swapchain->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb)) || !bb) return;
     s.cur_capture = uicap::take_capture(s.device, bb, s.cap_slot, s.cap_boundaries);
+    s.cur_capture_slot = s.cap_slot;
     s.cur_capture_bb = bb;
     bb->Release(); // only compared
     s.cap_max_boundaries = std::max(s.cap_max_boundaries, std::min(s.cap_boundaries, uicap::kSlots));
@@ -1845,10 +1904,10 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     if ((fr.probes > 0 || s.ui_probe_pending[s.frame_index]) && s.query_readback) {
         uint64_t* q = nullptr;
-        const SIZE_T off = (SIZE_T)s.frame_index * 5 * sizeof(uint64_t);
-        D3D12_RANGE rr{off, off + 5 * sizeof(uint64_t)};
+        const SIZE_T off = (SIZE_T)s.frame_index * Impl::kQueries * sizeof(uint64_t);
+        D3D12_RANGE rr{off, off + Impl::kQueries * sizeof(uint64_t)};
         if (SUCCEEDED(s.query_readback->Map(0, &rr, (void**)&q)) && q) {
-            const uint64_t* v = q + (size_t)s.frame_index * 5;
+            const uint64_t* v = q + (size_t)s.frame_index * Impl::kQueries;
             if (fr.probes > 0) {
                 const bool wd = fr.probes == 4;
                 Impl::ProbeSample ps{v[0], wd ? v[1] : v[0], wd ? v[2] : 0, wd ? v[3] : 0};
@@ -1856,7 +1915,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
             }
             if (s.ui_probe_pending[s.frame_index]) {
                 if (s.ui_probe_slot[s.frame_index] >= 0)
-                    s.evaluate_capture(s.ui_probe_slot[s.frame_index], v[4]);
+                    s.evaluate_capture(s.ui_probe_slot[s.frame_index], v[4], s.ui_av_pending[s.frame_index], v[5], v[6]);
                 else
                     s.evaluate_ui(v[4]);
             }
@@ -1866,6 +1925,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     fr.probes = 0;
     s.ui_probe_pending[s.frame_index] = false;
+    s.ui_av_pending[s.frame_index] = false;
     if (ui_active) s.write_ui_table(s.frame_index);
     s.ring_head = 0;
     if (FAILED(fr.alloc->Reset()) || FAILED(s.cmd->Reset(fr.alloc, nullptr))) {
@@ -2119,7 +2179,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
 
     // depth self-check (invisible: no color writes), then clear our depth for the real draw
     if (probe_count > 0) {
-        const UINT q0 = (UINT)s.frame_index * 5;
+        const UINT q0 = (UINT)s.frame_index * Impl::kQueries;
         for (int i = 0; i < probe_count; ++i) {
             s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
             s.cmd->SetGraphicsRootConstantBufferView(0, probe_cb[i]);
@@ -2134,36 +2194,71 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         s.cmd->SetGraphicsRootConstantBufferView(0, cb);
     }
     // UI mask: stencil 1 where the game's UI is (the avatar's pipelines only draw where stencil is 0). While the
-    // copies are still being tried, the mask is only measured, not used.
+    // copies are still being tried, the mask is only measured (after the avatar is drawn), not used.
     const bool cap_searching = capture != nullptr && !s.cap_selected;
-    if (ui_active) {
+    const bool measure = ui_active && (probe || capture != nullptr); // copies: every frame
+    D3D12_GPU_DESCRIPTOR_HANDLE ut = s.srv_heap->GetGPUDescriptorHandleForHeapStart();
+    ut.ptr += (UINT64)(s.ui_slot + (uint32_t)s.frame_index * 5) * s.srv_inc;
+    if (ui_active && capture) {
+        const auto cb0 = transition(capture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        s.cmd->ResourceBarrier(1, &cb0);
+    }
+    // the avatar's outline (where it passes the scenery check) into stencil bit 2, for checking the copy
+    const bool footprint = ui_active && capture && s.avmask_pso && measure;
+    if (footprint) {
+        s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+        s.cmd->OMSetStencilRef(2);
+        s.cmd->SetGraphicsRootConstantBufferView(0, cb);
+        draw_prims(32, false);
+        s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, f.reverse_z ? 0.0f : 1.0f, 0, 0, nullptr);
+    }
+    auto mask_pass = [&]() {
         s.cmd->SetPipelineState(s.mask_pso);
-        D3D12_GPU_DESCRIPTOR_HANDLE ut = s.srv_heap->GetGPUDescriptorHandleForHeapStart();
-        ut.ptr += (UINT64)(s.ui_slot + (uint32_t)s.frame_index * 5) * s.srv_inc;
-        if (capture) {
-            const auto cb0 = transition(capture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            s.cmd->ResourceBarrier(1, &cb0);
-        }
+        s.cmd->SetGraphicsRootConstantBufferView(0, cb);
         s.cmd->SetGraphicsRootDescriptorTable(3, ut);
         s.cmd->OMSetStencilRef(1);
-        const bool measure = probe || cap_searching; // while searching: every frame
-        const UINT qi = (UINT)s.frame_index * 5 + 4;
+        const UINT qi = (UINT)s.frame_index * Impl::kQueries + 4;
         if (measure) s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi);
         s.cmd->DrawInstanced(3, 1, 0, 0);
         if (measure) {
             s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi);
             s.cmd->ResolveQueryData(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, qi, 1, s.query_readback, (UINT64)qi * sizeof(uint64_t));
             s.ui_probe_pending[s.frame_index] = true;
-            s.ui_probe_slot[s.frame_index] = capture ? s.cap_slot : -1;
+            s.ui_probe_slot[s.frame_index] = capture ? s.cur_capture_slot : -1; // the copy actually used
         }
-        s.cmd->OMSetStencilRef(0);
-        if (cap_searching) s.cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-        if (capture) {
-            const auto cb1 = transition(capture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            s.cmd->ResourceBarrier(1, &cb1);
+    };
+    if (ui_active && !cap_searching) mask_pass();
+    s.cmd->SetGraphicsRootConstantBufferView(0, cb);
+    s.cmd->OMSetStencilRef(2); // drawn where stencil bit 1 is clear
+    draw_prims(0, false);
+    if (ui_active && cap_searching) mask_pass(); // measured only: the avatar is already drawn
+    // A copy still holding an earlier finished frame contains the avatar drawn into it then, so it differs from the
+    // new frame mostly inside the avatar's outline. Count the differing pixels inside the outline, and the outline.
+    if (footprint) {
+        FrameConstants all = fc;
+        all.depth_mode[1] = -1.0f; // nothing discarded: counts every pixel of the outline
+        const auto cb_all = s.ring_alloc(&all, sizeof(all));
+        if (cb_all) {
+            s.cmd->SetPipelineState(s.avmask_pso);
+            s.cmd->SetGraphicsRootDescriptorTable(3, ut);
+            s.cmd->OMSetStencilRef(2);
+            const UINT q5 = (UINT)s.frame_index * Impl::kQueries + 5;
+            s.cmd->SetGraphicsRootConstantBufferView(0, cb);
+            s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q5);
+            s.cmd->DrawInstanced(3, 1, 0, 0);
+            s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q5);
+            s.cmd->SetGraphicsRootConstantBufferView(0, cb_all);
+            s.cmd->BeginQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q5 + 1);
+            s.cmd->DrawInstanced(3, 1, 0, 0);
+            s.cmd->EndQuery(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q5 + 1);
+            s.cmd->ResolveQueryData(s.query_heap, D3D12_QUERY_TYPE_OCCLUSION, q5, 2, s.query_readback, (UINT64)q5 * sizeof(uint64_t));
+            s.ui_av_pending[s.frame_index] = true;
         }
     }
-    draw_prims(0, false);
+    if (ui_active && capture) {
+        const auto cb1 = transition(capture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        s.cmd->ResourceBarrier(1, &cb1);
+    }
 
     D3D12_RESOURCE_BARRIER b1[3] = {transition(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, rest_state),
                                     transition(bone_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),

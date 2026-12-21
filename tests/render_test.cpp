@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -794,13 +795,17 @@ int main(int argc, char** argv) {
             const UINT bi = g.sc->GetCurrentBackBufferIndex();
             ID3D12Resource* bb = nullptr;
             g.sc->GetBuffer(bi, __uuidof(ID3D12Resource), (void**)&bb);
+            bool late_scene = false;
             auto game_frame_sc = [&]() {
                 g.begin();
                 auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 g.cmd->ResourceBarrier(1, &b0);
+                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
+                // another pass before the scene is written: the buffer still holds the previous finished frame
                 g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // scene / tonemap pass
-                g.cmd->ClearRenderTargetView(hs[bi], bg, 0, nullptr);
+                if (!late_scene) g.cmd->ClearRenderTargetView(hs[bi], bg, 0, nullptr);
                 g.cmd->OMSetRenderTargets(1, &hud[bi], FALSE, nullptr); // HUD pass
+                if (late_scene) g.cmd->ClearRenderTargetView(hud[bi], bg, 0, nullptr); // scene written in the HUD pass
                 g.cmd->ClearRenderTargetView(hud[bi], white, 1, &box);
                 auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
                 g.cmd->ResourceBarrier(1, &b1);
@@ -841,6 +846,45 @@ int main(int argc, char** argv) {
             }
             if (covered_cap > covered_before / 50 || r.ui_status().find("screen copy") == std::string::npos || lc < 1.0) {
                 std::printf("FAIL: HUD copy not used\n");
+                ++fails;
+            }
+            // the game changes: the chosen pass now holds the previous frame (avatar included). The mod must notice and
+            // stop hiding the avatar.
+            late_scene = true;
+            // avatar pixels outside the HUD box (differ from the background)
+            auto avatar_px = [&]() {
+                const auto px = read_target(g);
+                long n = 0;
+                for (UINT y = 0; y < H; ++y)
+                    for (UINT x = 0; x < W; ++x) {
+                        if ((LONG)x >= box.left && (LONG)x < box.right && (LONG)y >= box.top && (LONG)y < box.bottom) continue;
+                        const uint8_t* q = &px[((size_t)y * W + x) * 4];
+                        if (std::abs(q[0] - (int)(bg[0] * 255 + 0.5f)) > 8 || std::abs(q[1] - (int)(bg[1] * 255 + 0.5f)) > 8 ||
+                            std::abs(q[2] - (int)(bg[2] * 255 + 0.5f)) > 8)
+                            ++n;
+                    }
+                return n;
+            };
+            g_target = bb;
+            const long px_good = avatar_px();
+            g_target = keep;
+            long ll = 1L << 30;
+            for (int i = 0; i < 200; ++i) {
+                game_frame_sc();
+                r.begin_present(true);
+                r.render(f);
+                g.wait();
+                if (i >= 190) { // the darkest of the last frames (an old frame in the copy makes the avatar blink)
+                    g_target = bb;
+                    ll = std::min(ll, avatar_px());
+                    g_target = keep;
+                }
+                uicap::next_present();
+            }
+            std::printf("HUD copy after the game changed: %s; avatar pixels outside the HUD box %ld (fewest of the last 10 frames), %ld before\n",
+                        r.ui_status().c_str(), ll, px_good);
+            if (ll < px_good * 0.9) {
+                std::printf("FAIL: a copy holding the previous frame hides the avatar\n");
                 ++fails;
             }
             r.begin_present(false);

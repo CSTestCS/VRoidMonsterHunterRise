@@ -88,7 +88,10 @@ Also useful:
   The game keeps no picture without its HUD, so the mod copies the screen itself while the game
   draws it, and picks the copy taken just before the HUD (it tries each of the game's drawing
   passes in turn). The first few seconds after loading it searches ("searching for the picture
-  before the HUD"); it reads "on, screen copy before the HUD" when it works. It needs the HUD on screen to find it. If it says anything else, please send
+  before the HUD"); it reads "on, screen copy before the HUD" when it works. It needs the HUD
+  on screen to find it, and the avatar is always drawn while it searches. Copies that still hold
+  an earlier frame (they would hide the avatar, or make it blink when the Palico or anything
+  moves near it) are recognised and never used. If it says anything else, please send
   status.json ("ui_layering" says what the mod saw).
 * Black screen after loading into a quest -> since v1.3.1 the mod waits until the game's picture
   is back (menu line "Game picture"); the hunter is shown and the avatar not drawn until then.

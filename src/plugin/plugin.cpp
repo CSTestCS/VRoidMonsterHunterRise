@@ -33,7 +33,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.4";
+constexpr const char* kVersion = "1.4.5";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
