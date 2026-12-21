@@ -110,6 +110,13 @@ InvokeResult call(void* obj, const char* method, void* arg0) {
     return invoke(method_on_object(obj, method), obj, a, 1);
 }
 
+void add_ref(void* managed) {
+    if (managed) sdk()->managed_object->add_ref((REFrameworkManagedObjectHandle)managed);
+}
+void release(void* managed) {
+    if (managed) sdk()->managed_object->release((REFrameworkManagedObjectHandle)managed);
+}
+
 bool is_managed(void* p) {
     if (p == nullptr || !readable(p, 0x10)) return false;
     return sdk()->managed_object->is_managed_object(p);

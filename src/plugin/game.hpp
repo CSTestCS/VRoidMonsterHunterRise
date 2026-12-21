@@ -90,6 +90,11 @@ public:
     // Called every frame while the avatar is shown. Rescans periodically: the player's hierarchy plus any mesh in the
     // scene that sits on the player and is skinned to a full skeleton (body parts that are not children of the player).
     void apply(void* player_game_object, const Vec3& player_pos);
+    // Does the slow search for a new player object without hiding anything yet (call while the screen is dark).
+    void prepare(void* player_game_object, const Vec3& player_pos);
+    // How long the last searches took (status.json)
+    double scene_scan_ms() const { return m_scene_scan_ms; }
+    double player_scan_ms() const { return m_player_scan_ms; }
     // Restores everything hidden by apply()
     void restore();
 
@@ -103,6 +108,7 @@ public:
 
 private:
     void scan(void* game_object, const Vec3& player_pos, bool include_scene);
+    bool scan_new_player(void* go, const Vec3& player_pos);
     bool is_visible(void* mesh);
     void scan_scene(const Vec3& player_pos, std::vector<void*>& found_gos);
     void set_visible(void* mesh, bool visible);
@@ -120,7 +126,8 @@ private:
     std::vector<std::string> m_keep;
     void* m_scanned_for{nullptr};
     int m_frames_since_scan{0};
-    int m_frames_since_scene_scan{0};
+    bool m_need_hide{false};
+    double m_scene_scan_ms{0}, m_player_scan_ms{0};
     size_t m_check_index{0};
     bool m_reapply_every_frame{false};
     int m_reshown{0};
@@ -180,13 +187,23 @@ struct SunSnapshot {
 
 class GameSun {
 public:
-    // Call every frame on the game thread; rescans about once per second.
+    // Call every frame on the game thread. Re-reads the known lights about once per second (cheap); the search of
+    // the whole scene for lights (slow) runs only after request_search() (a load) or when no light is known.
     void update();
+    void request_search() { m_search_requested = true; }
     const SunSnapshot& get() const { return m_sun; }
+    double search_ms() const { return m_search_ms; }
 
 private:
+    void search();
+    SunSnapshot evaluate();
     SunSnapshot m_sun;
+    std::vector<void*> m_lights; // directional light components (referenced)
     int m_cooldown{0};
+    bool m_search_requested{true};
+    int m_frames_since_search{0};
+    int m_empty_searches{0};
+    double m_search_ms{0};
 };
 
 } // namespace vam

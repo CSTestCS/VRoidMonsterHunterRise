@@ -56,6 +56,8 @@ WEAPON MODELS (menu "Weapon models")
      hunter's own weapon is hidden; the two are never shown together.
   With two weapons (dual blades, sword and shield, charge blade...) the model is shown in both hands.
   "Position, rotation and size" turns or moves it if it points the wrong way (saved per file).
+  The game holds the second weapon turned differently, so "Offhand" has its own move / turn
+  values; each one follows the main hand until you change it.
   "Weapon materials" gives each part of the weapon a surface type, like the avatar's materials.
 
 MATERIALS (menu "Materials")
@@ -91,7 +93,9 @@ Also useful:
   scenery check off when the game's depth buffer would hide the whole avatar. 0 pixels means the
   avatar is drawn somewhere off screen: please send status.json.
 * Stutter / lag spikes -> status.json "slowest_steps" lists the mod's slowest steps of the last
-  ~10 seconds (anything over 2 ms). Please send it along with the problem.
+  ~10 seconds (anything over 2 ms). Please send it along with the problem. Since v1.5.2 the two
+  searches of the whole scene (the hunter's parts and the sun) run once per load, while the
+  loading screen or fade is still up, instead of every few seconds during play.
 * "Plugin: NOT LOADED"      -> VRoidAvatar.dll must be in <game>\reframework\plugins\ and REFramework installed.
 * Avatar not visible, hunter still visible -> check the status for an error; make sure the game is in DX12 mode.
 * Avatar looks inside-out   -> Troubleshooting > "Flip triangle winding".

@@ -53,6 +53,9 @@ InvokeResult call(void* obj, const char* method);
 InvokeResult call(void* obj, const char* method, void* arg0);
 
 bool is_managed(void* p);
+// keep a managed object alive across frames / let it go
+void add_ref(void* managed);
+void release(void* managed);
 REFrameworkTypeDefinitionHandle type_of(void* managed);
 std::string type_name(REFrameworkTypeDefinitionHandle t);
 bool is_a(void* managed, const char* type_name);

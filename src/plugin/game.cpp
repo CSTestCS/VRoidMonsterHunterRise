@@ -487,18 +487,46 @@ bool MeshHider::is_visible(void* mesh) {
     return r.ok && r.boolean();
 }
 
+static double ms_since(const LARGE_INTEGER& t0) {
+    LARGE_INTEGER t1, f;
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&f);
+    return (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+
+// The whole-scene search for body parts outside the player's hierarchy takes up to half a second, so it runs only
+// once per player object (after a load), ideally while the loading screen is still up (prepare()).
+bool MeshHider::scan_new_player(void* go, const Vec3& player_pos) {
+    if (go == m_scanned_for) return false;
+    restore();
+    m_scanned_for = go;
+    m_frames_since_scan = 0;
+    LARGE_INTEGER t0;
+    QueryPerformanceCounter(&t0);
+    scan(go, player_pos, true);
+    m_scene_scan_ms = ms_since(t0);
+    m_need_hide = true;
+    return true;
+}
+
+void MeshHider::prepare(void* go, const Vec3& player_pos) {
+    if (go != nullptr) scan_new_player(go, player_pos);
+}
+
 void MeshHider::apply(void* go, const Vec3& player_pos) {
     if (go == nullptr) return;
-    bool reapply = m_reapply_every_frame;
-    // Rescan the player's own objects every 5 s (equipment changes); the whole scene only once a minute.
-    if (go != m_scanned_for || ++m_frames_since_scan > 300) {
-        const bool new_player = go != m_scanned_for;
-        if (new_player) restore();
-        m_scanned_for = go;
+    bool reapply = m_reapply_every_frame || m_need_hide;
+    m_need_hide = false;
+    // Rescan the player's own objects every 5 s (equipment changes); the whole scene only for a new player.
+    if (scan_new_player(go, player_pos)) {
+        reapply = true;
+        m_need_hide = false;
+    } else if (++m_frames_since_scan > 300) {
         m_frames_since_scan = 0;
-        const bool scene = new_player || ++m_frames_since_scene_scan >= 12;
-        if (scene) m_frames_since_scene_scan = 0;
-        scan(go, player_pos, scene);
+        LARGE_INTEGER t0;
+        QueryPerformanceCounter(&t0);
+        scan(go, player_pos, false);
+        m_player_scan_ms = ms_since(t0);
         reapply = true;
     } else if (!m_entries.empty()) {
         // Check one hidden mesh per frame; if the game showed it again, hide everything again (and from now on
@@ -524,6 +552,7 @@ void MeshHider::restore() {
     m_weapon_gos.clear();
     m_weapon_names.clear();
     m_scanned_for = nullptr;
+    m_need_hide = false;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1018,29 +1047,54 @@ float luminance(const Vec3& c) { return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.
 
 } // namespace
 
-void GameSun::update() {
-    if (m_cooldown-- > 0) return;
-    m_cooldown = 240; // a scene-wide search: keep it rare
-
-    SunSnapshot best;
+void GameSun::search() {
+    for (void* l : m_lights) re::release(l);
+    m_lights.clear();
+    m_search_requested = false;
+    m_frames_since_search = 0;
+    LARGE_INTEGER t0;
+    QueryPerformanceCounter(&t0);
     static REFrameworkMethodHandle get_current_scene = nullptr;
     if (get_current_scene == nullptr) get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
     void* sm = re::native_singleton("via.SceneManager");
     void* type = re::system_type("via.render.DirectionalLight");
-    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) {
-        m_sun = best;
-        return;
-    }
+    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) return;
     void* scene = re::invoke(get_current_scene, sm).ptr();
-    if (!re::is_managed(scene)) {
-        m_sun = best;
-        return;
-    }
+    if (!re::is_managed(scene)) return;
     void* lights = re::call(scene, "findComponents(System.Type)", type).ptr();
-    const int n = std::min(re::array_count(lights), 64);
-    float best_score = -1.0f;
+    const int n = std::min(re::array_count(lights), 32);
     for (int i = 0; i < n; ++i) {
         void* light = re::array_element(lights, i);
+        if (!re::is_managed(light)) continue;
+        re::add_ref(light);
+        m_lights.push_back(light);
+    }
+    m_search_ms = ms_since(t0);
+}
+
+void GameSun::update() {
+    ++m_frames_since_search;
+    // a new area (request), or no light known: search the scene, at most every 20 s and 3 times in a row
+    // (the area's lights may only appear a moment after the load)
+    bool searched = false;
+    if (m_search_requested) {
+        m_empty_searches = 0;
+        search();
+        searched = true;
+    } else if (!m_sun.valid && m_empty_searches < 3 && m_frames_since_search > 1200) {
+        search();
+        searched = true;
+    }
+    if (!searched && m_cooldown-- > 0) return;
+    m_cooldown = 60;
+    m_sun = evaluate();
+    if (searched) m_empty_searches = m_sun.valid ? 0 : m_empty_searches + 1;
+}
+
+SunSnapshot GameSun::evaluate() {
+    SunSnapshot best;
+    float best_score = -1.0f;
+    for (void* light : m_lights) {
         if (!re::is_managed(light)) continue;
         const auto en = re::call(light, "get_Enabled");
         if (en.ok && !en.boolean()) continue;
@@ -1092,7 +1146,7 @@ void GameSun::update() {
         best.intensity = intensity;
         best.name = re::read_string(re::call(go, "get_Name").ptr());
     }
-    m_sun = best;
+    return best;
 }
 
 } // namespace vam

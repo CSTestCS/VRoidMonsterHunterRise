@@ -35,7 +35,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.5.1";
+constexpr const char* kVersion = "1.5.2";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -490,6 +490,12 @@ void write_status() {
     s["bone_matching"] = g->map_method;
     s["hidden_meshes"] = g->hider.hidden_count();
     s["hide_method"] = g->hider.method();
+    {
+        char b[160];
+        std::snprintf(b, sizeof b, "whole scene %.0f ms (once per load), the hunter's own parts %.1f ms (every 5 s)", g->hider.scene_scan_ms(),
+                      g->hider.player_scan_ms());
+        s["hunter_parts_search"] = b;
+    }
     s["hunter_joints"] = g->hunter.skeleton().size();
     s["retarget_ok"] = g->rt_ok;
     s["retarget_error"] = g->rt_error;
@@ -510,6 +516,7 @@ void write_status() {
         const auto& sun = g->sun.get();
         s["sun"] = json{{"found", sun.valid},
                         {"lights", sun.lights},
+                        {"search_ms", g->sun.search_ms()},
                         {"name", sun.name},
                         {"intensity", sun.intensity},
                         {"color", {sun.color.x, sun.color.y, sun.color.z}},
@@ -728,18 +735,27 @@ void place_weapons(const SourcePose& pose, std::vector<Mat4>& palette) {
         for (const auto& n : st.hider.weapon_names()) st.weapon_parts += (st.weapon_parts.empty() ? "" : ", ") + n;
     }
     if (found > 0) {
-        // the player's adjustment for this weapon model
-        Vec3 adj_pos{0, 0, 0}, adj_rot{0, 0, 0};
-        float adj_scale = 1.0f;
-        if (st.settings.weapon_adjust.contains(st.weapon.file) && st.settings.weapon_adjust[st.weapon.file].is_object()) {
-            const json& a = st.settings.weapon_adjust[st.weapon.file];
-            auto num = [&](const char* k, float d) { return a.contains(k) && a[k].is_number() ? a[k].get<float>() : d; };
-            adj_pos = Vec3{num("x", 0), num("y", 0), num("z", 0)} * 0.01f; // cm
-            adj_rot = Vec3{num("rx", 0), num("ry", 0), num("rz", 0)} * (3.14159265f / 180.0f);
-            adj_scale = std::clamp(num("scale", 1.0f), 0.01f, 100.0f);
+        // the player's adjustment for this weapon model: main hand (x, y, z, rx, ry, rz), offhand (lx ... lrz; each
+        // falls back to the main hand's value until set), and one size for both
+        Mat4 adjust[2];
+        {
+            json a = json::object();
+            if (st.settings.weapon_adjust.contains(st.weapon.file) && st.settings.weapon_adjust[st.weapon.file].is_object())
+                a = st.settings.weapon_adjust[st.weapon.file];
+            auto num = [&](const std::string& k, float d) { return a.contains(k) && a[k].is_number() ? a[k].get<float>() : d; };
+            const float scale = std::clamp(num("scale", 1.0f), 0.01f, 100.0f);
+            const float deg = 3.14159265f / 180.0f;
+            for (int h = 0; h < 2; ++h) {
+                auto v = [&](const char* k) {
+                    const float main = num(k, 0.0f);
+                    return h == 0 ? main : num(std::string{"l"} + k, main);
+                };
+                const Vec3 pos = Vec3{v("x"), v("y"), v("z")} * 0.01f; // cm
+                const Quat q = Quat::axis_angle({0, 0, 1}, v("rz") * deg) * Quat::axis_angle({0, 1, 0}, v("ry") * deg) *
+                               Quat::axis_angle({1, 0, 0}, v("rx") * deg);
+                adjust[h] = Mat4::translation(pos) * Mat4::rotation(q) * Mat4::scale(scale);
+            }
         }
-        const Quat adj_q = Quat::axis_angle({0, 0, 1}, adj_rot.z) * Quat::axis_angle({0, 1, 0}, adj_rot.y) * Quat::axis_angle({1, 0, 0}, adj_rot.x);
-        const Mat4 adjust = Mat4::translation(adj_pos) * Mat4::rotation(adj_q) * Mat4::scale(adj_scale);
         const auto& map = st.retargeter.map();
         const auto& nodes = st.retargeter.node_world();
         for (int i = 0; i < 2; ++i) {
@@ -764,9 +780,9 @@ void place_weapons(const SourcePose& pose, std::vector<Mat4>& palette) {
             const Vec3 hunter_joint = pose.pos[map[b]];
             const Vec3 avatar_bone = nodes[st.avatar.model->bone((HumanBone)b)].get_translation();
             const Vec3 pos = avatar_bone + (wp[i].pos - hunter_joint);
-            w[i] = Mat4::translation(pos) * Mat4::rotation(wp[i].rot) * adjust;
+            // the game's main-hand weapon is listed first; with one weapon object only the main hand is used
+            w[i] = Mat4::translation(pos) * Mat4::rotation(wp[i].rot) * adjust[i];
         }
-        // one game weapon object (e.g. a great sword): only the main hand; two (dual blades): both
     }
     palette.push_back(w[0]);
     palette.push_back(w[1]);
@@ -1173,6 +1189,13 @@ void on_begin_rendering() {
             st.hidden_applied = true;
         } else {
             restore_hunter();
+            if (st.settings.hide_hunter && !st.scene_visible) {
+                // loading screen / fade: do the slow search for the hunter's parts now, not once the game is visible
+                Timed t{"hunter parts search (loading screen)"};
+                st.hider.set_keep_patterns(st.settings.keep_visible);
+                st.hider.set_show_weapons(st.settings.show_weapons);
+                st.hider.prepare(st.hunter.game_object(), pose.root_pos);
+            }
         }
 
         if (!gpu_ready) {
@@ -1211,6 +1234,7 @@ void on_begin_rendering() {
         // hunter is not on screen with the chosen camera (loading screens).
         if (st.settle_skeleton_id != st.hunter.skeleton_id()) {
             st.settle_skeleton_id = st.hunter.skeleton_id();
+            st.sun.request_search(); // new area: find its lights once (slow), while the picture is still settling
             st.settle_frames = 30;
         }
         const bool settled = st.settle_frames <= 0 || --st.settle_frames <= 0;

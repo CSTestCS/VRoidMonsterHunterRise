@@ -94,13 +94,14 @@ local function material_editor(file, mats, what, id)
     end
 end
 
--- position / rotation / size of the chosen weapon model, saved per weapon file
+-- position / rotation / size of the chosen weapon model, saved per weapon file. The offhand copy (dual blades,
+-- shield...) has its own position and rotation ("l" keys); until one is set it uses the main hand's value.
 local function weapon_adjust_editor(file)
     if type(settings.weapon_adjust) ~= "table" then settings.weapon_adjust = {} end
     local a = settings.weapon_adjust[file]
     if type(a) ~= "table" then a = {} end
     local function num(label, key, min, max, default, tooltip)
-        local changed, v = imgui.slider_float(label .. "##wadj", a[key] or default, min, max)
+        local changed, v = imgui.slider_float(label, a[key] or default, min, max)
         if changed then
             a[key] = v
             settings.weapon_adjust[file] = a
@@ -108,13 +109,30 @@ local function weapon_adjust_editor(file)
         end
         if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
     end
-    num("Move X (cm)", "x", -50.0, 50.0, 0.0, "Along the weapon's own axes, from the handle")
-    num("Move Y (cm)", "y", -50.0, 50.0, 0.0)
-    num("Move Z (cm)", "z", -50.0, 50.0, 0.0)
-    num("Turn X (degrees)", "rx", -180.0, 180.0, 0.0, "If the blade points the wrong way, try 90 / -90 / 180 on one axis")
-    num("Turn Y (degrees)", "ry", -180.0, 180.0, 0.0)
-    num("Turn Z (degrees)", "rz", -180.0, 180.0, 0.0)
-    num("Size", "scale", 0.1, 5.0, 1.0, "1.0 = the size in the .fbx file")
+    local function hand(prefix, id, main)
+        local function d(k) return main and 0.0 or (a[k] or 0.0) end
+        num("Move X (cm)##" .. id, prefix .. "x", -50.0, 50.0, d("x"), "Along the weapon's own axes, from the handle")
+        num("Move Y (cm)##" .. id, prefix .. "y", -50.0, 50.0, d("y"))
+        num("Move Z (cm)##" .. id, prefix .. "z", -50.0, 50.0, d("z"))
+        num("Turn X (degrees)##" .. id, prefix .. "rx", -180.0, 180.0, d("rx"), "If the blade points the wrong way, try 90 / -90 / 180 on one axis")
+        num("Turn Y (degrees)##" .. id, prefix .. "ry", -180.0, 180.0, d("ry"))
+        num("Turn Z (degrees)##" .. id, prefix .. "rz", -180.0, 180.0, d("rz"))
+    end
+    num("Size##wadj", "scale", 0.1, 5.0, 1.0, "1.0 = the size in the .fbx file (both hands)")
+    if imgui.tree_node("Main hand (right)") then
+        hand("", "wmain", true)
+        imgui.tree_pop()
+    end
+    if imgui.tree_node("Offhand (left: second dual blade, shield...)") then
+        imgui.text("Until changed here, each value follows the main hand.")
+        hand("l", "woff", false)
+        if imgui.button("Offhand: follow the main hand again##woff") then
+            for _, k in ipairs({ "lx", "ly", "lz", "lrx", "lry", "lrz" }) do a[k] = nil end
+            settings.weapon_adjust[file] = a
+            save()
+        end
+        imgui.tree_pop()
+    end
     if imgui.button("Reset position, rotation and size##wadj") then
         settings.weapon_adjust[file] = nil
         save()
