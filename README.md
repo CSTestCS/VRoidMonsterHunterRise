@@ -54,8 +54,8 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
 * **Weapon models**: `.fbx` files in `reframework/data/VRoidAvatar/weapons` (binary or ASCII FBX 7.x,
   `src/core/fbx.cpp`) are loaded with their materials and textures and uploaded with the avatar as two copies on
   two extra skinning matrices. Each frame the game's weapon objects (`DB_R085`, `DB_L085`, ...) give the rotation;
-  the position keeps the weapon's offset from the nearest hunter joint, measured from the matching avatar bone. They
-  are only shown while "Show the hunter's weapon" is off.
+  the position keeps the weapon's offset from the nearest hunter joint, measured from the matching avatar bone. The menu
+  turns them about the model's own axes (a stored quaternion); the hunter's weapon can be shown alongside.
 * **Frame pairing**: the game thread can hand over the next frame's data while the current picture is presented.
   The same hooks note which frame data was newest when the game started recording each frame, and the renderer
   draws that one, so the avatar stays locked to the weapon and the world while the camera turns.

@@ -94,42 +94,109 @@ local function material_editor(file, mats, what, id)
     end
 end
 
--- position / rotation / size of the chosen weapon model, saved per weapon file. The offhand copy (dual blades,
--- shield...) has its own position and rotation ("l" keys); until one is set it uses the main hand's value.
+-- quaternions {x, y, z, w} for the weapon rotation
+local function qmul(a, b)
+    return {
+        a[4] * b[1] + a[1] * b[4] + a[2] * b[3] - a[3] * b[2],
+        a[4] * b[2] - a[1] * b[3] + a[2] * b[4] + a[3] * b[1],
+        a[4] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[4],
+        a[4] * b[4] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+    }
+end
+local function qaxis(axis, degrees)
+    local h = math.rad(degrees) * 0.5
+    local s = math.sin(h)
+    return { axis[1] * s, axis[2] * s, axis[3] * s, math.cos(h) }
+end
+local function qnorm(q)
+    local l = math.sqrt(q[1] * q[1] + q[2] * q[2] + q[3] * q[3] + q[4] * q[4])
+    if l < 1e-6 then return { 0, 0, 0, 1 } end
+    return { q[1] / l, q[2] / l, q[3] / l, q[4] / l }
+end
+
+-- position / rotation / size of the chosen weapon model, saved per weapon file. Rotation is turned about the
+-- model's own axes (each turn is added to the current one), movement is along the model's own axes. The offhand copy
+-- (second dual blade, shield...) can have its own values ("l" keys).
 local function weapon_adjust_editor(file)
     if type(settings.weapon_adjust) ~= "table" then settings.weapon_adjust = {} end
     local a = settings.weapon_adjust[file]
     if type(a) ~= "table" then a = {} end
-    local function num(label, key, min, max, default, tooltip)
-        local changed, v = imgui.slider_float(label, a[key] or default, min, max)
-        if changed then
-            a[key] = v
-            settings.weapon_adjust[file] = a
-            save()
+    local function store()
+        settings.weapon_adjust[file] = a
+        save()
+    end
+    local function get_q(p)
+        if a[p .. "qw"] ~= nil then
+            return { a[p .. "qx"] or 0, a[p .. "qy"] or 0, a[p .. "qz"] or 0, a[p .. "qw"] or 1 }
         end
-        if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
+        -- settings from v1.5.0-1.5.2 (angles): the same rotation the plugin made from them
+        local q = qmul(qmul(qaxis({ 0, 0, 1 }, a[p .. "rz"] or 0), qaxis({ 0, 1, 0 }, a[p .. "ry"] or 0)), qaxis({ 1, 0, 0 }, a[p .. "rx"] or 0))
+        return q
     end
-    local function hand(prefix, id, main)
-        local function d(k) return main and 0.0 or (a[k] or 0.0) end
-        num("Move X (cm)##" .. id, prefix .. "x", -50.0, 50.0, d("x"), "Along the weapon's own axes, from the handle")
-        num("Move Y (cm)##" .. id, prefix .. "y", -50.0, 50.0, d("y"))
-        num("Move Z (cm)##" .. id, prefix .. "z", -50.0, 50.0, d("z"))
-        num("Turn X (degrees)##" .. id, prefix .. "rx", -180.0, 180.0, d("rx"), "If the blade points the wrong way, try 90 / -90 / 180 on one axis")
-        num("Turn Y (degrees)##" .. id, prefix .. "ry", -180.0, 180.0, d("ry"))
-        num("Turn Z (degrees)##" .. id, prefix .. "rz", -180.0, 180.0, d("rz"))
+    local function set_q(p, q)
+        q = qnorm(q)
+        a[p .. "qx"], a[p .. "qy"], a[p .. "qz"], a[p .. "qw"] = q[1], q[2], q[3], q[4]
+        a[p .. "rx"], a[p .. "ry"], a[p .. "rz"] = nil, nil, nil
+        store()
     end
-    num("Size##wadj", "scale", 0.1, 5.0, 1.0, "1.0 = the size in the .fbx file (both hands)")
+    local function hand(p, id)
+        for _, ax in ipairs({ { "X", "x" }, { "Y", "y" }, { "Z", "z" } }) do
+            local changed, v = imgui.slider_float("Move along the model's " .. ax[1] .. " (cm)##" .. id .. ax[2], a[p .. ax[2]] or 0.0, -50.0, 50.0)
+            if changed then
+                a[p .. ax[2]] = v
+                store()
+            end
+        end
+        imgui.text("Turn about the model's own axes (each click adds to the current rotation):")
+        local axes = { { "X", { 1, 0, 0 } }, { "Y", { 0, 1, 0 } }, { "Z", { 0, 0, 1 } } }
+        for _, ax in ipairs(axes) do
+            imgui.text("  " .. ax[1] .. ":")
+            for _, step in ipairs({ -90, -15, -1, 1, 15, 90 }) do
+                imgui.same_line()
+                local label = (step > 0 and "+" or "") .. step .. "##" .. id .. ax[1] .. step
+                if imgui.button(label) then
+                    -- multiplying on the right turns about the model's own (already turned) axis
+                    set_q(p, qmul(get_q(p), qaxis(ax[2], step)))
+                end
+            end
+        end
+        if imgui.button("Reset rotation##" .. id) then set_q(p, { 0, 0, 0, 1 }) end
+        imgui.same_line()
+        if imgui.button("Reset movement##" .. id) then
+            a[p .. "x"], a[p .. "y"], a[p .. "z"] = nil, nil, nil
+            store()
+        end
+    end
+
+    local changed, v = imgui.slider_float("Size##wadj", a.scale or 1.0, 0.1, 5.0)
+    if changed then
+        a.scale = v
+        store()
+    end
+    if imgui.is_item_hovered() then imgui.set_tooltip("1.0 = the size in the .fbx file (both hands)") end
+
     if imgui.tree_node("Main hand (right)") then
-        hand("", "wmain", true)
+        hand("", "wmain")
         imgui.tree_pop()
     end
     if imgui.tree_node("Offhand (left: second dual blade, shield...)") then
-        imgui.text("Until changed here, each value follows the main hand.")
-        hand("l", "woff", false)
-        if imgui.button("Offhand: follow the main hand again##woff") then
-            for _, k in ipairs({ "lx", "ly", "lz", "lrx", "lry", "lrz" }) do a[k] = nil end
-            settings.weapon_adjust[file] = a
-            save()
+        local own = a.lqw ~= nil or a.lx ~= nil or a.ly ~= nil or a.lz ~= nil or a.lrx ~= nil or a.lry ~= nil or a.lrz ~= nil
+        local c2, v2 = imgui.checkbox("Own position and rotation for the offhand", own)
+        if c2 then
+            if v2 then
+                -- start from the main hand's values
+                local q = get_q("")
+                a.lx, a.ly, a.lz = a.x, a.y, a.z
+                set_q("l", q)
+            else
+                for _, k in ipairs({ "lx", "ly", "lz", "lqx", "lqy", "lqz", "lqw", "lrx", "lry", "lrz" }) do a[k] = nil end
+                store()
+            end
+        end
+        if own and not c2 or (c2 and v2) then
+            hand("l", "woff")
+        else
+            imgui.text("The offhand uses the main hand's position and rotation.")
         end
         imgui.tree_pop()
     end
@@ -236,15 +303,12 @@ re.on_draw_ui(function()
             save()
         end
         if imgui.is_item_hovered() then
-            imgui.set_tooltip("Shown instead of the hunter's weapon when \"Show the hunter's weapon\" (Hunter section) is off.\nWith two weapons (dual blades, shield...) it is shown in both hands.")
+            imgui.set_tooltip("Drawn where the game holds the hunter's weapon. Hunter > \"Show the hunter's weapon\" decides whether the\ngame's own weapon is shown as well (handy as a guide while positioning).\nWith two weapons (dual blades, shield...) it is shown in both hands.")
         end
         if #wlist == 0 then
             imgui.text("Put .fbx files (origin = handle) into:")
             imgui.text("  <game folder>\\reframework\\data\\VRoidAvatar\\weapons")
             imgui.text("then press \"Reload avatar / re-scan folder\".")
-        end
-        if settings.show_weapons and (settings.weapon_model or "") ~= "" then
-            imgui.text_colored("Untick \"Show the hunter's weapon\" (Hunter section) to use the weapon model.", 0xFF40C0FF)
         end
         if status.weapon_loading then imgui.text("Loading the weapon model...") end
         if status.weapon_error and status.weapon_error ~= "" then

@@ -9,6 +9,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -35,7 +37,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.5.2";
+constexpr const char* kVersion = "1.5.3";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -225,6 +227,63 @@ std::vector<std::string> list_files(const fs::path& dir, const char* want_ext) {
 std::vector<std::string> list_avatars() { return list_files(g_avatar_dir, ".vrm"); }
 std::vector<std::string> list_weapons() { return list_files(g_weapon_dir, ".fbx"); }
 
+// ---- disk work off the game thread: status.json writes and the folder listings (a write or a listing can take
+// tens of milliseconds, e.g. while an antivirus scans the file) ----
+struct DiskWorker {
+    std::mutex m;
+    std::condition_variable cv;
+    std::string status_text;
+    bool status_pending{false};
+    bool relist{false};
+    std::vector<std::string> avatars, weapons;
+} g_disk;
+bool g_disk_started{false};
+
+void disk_thread() {
+    ULONGLONG listed_at = GetTickCount64();
+    for (;;) {
+        std::string text;
+        bool write = false, relist = false;
+        {
+            std::unique_lock lk{g_disk.m};
+            g_disk.cv.wait_for(lk, std::chrono::seconds(1), [] { return g_disk.status_pending || g_disk.relist; });
+            if (g_disk.status_pending) {
+                text = std::move(g_disk.status_text);
+                g_disk.status_pending = false;
+                write = true;
+            }
+            relist = g_disk.relist;
+            g_disk.relist = false;
+        }
+        if (write) write_file_atomic(g_data_dir / "status.json", text);
+        const ULONGLONG now = GetTickCount64();
+        if (relist || now - listed_at > 4000) {
+            listed_at = now;
+            auto a = list_avatars();
+            auto w = list_weapons();
+            std::lock_guard lk{g_disk.m};
+            g_disk.avatars = std::move(a);
+            g_disk.weapons = std::move(w);
+        }
+    }
+}
+
+std::vector<std::string> cached_avatars() {
+    std::lock_guard lk{g_disk.m};
+    return g_disk.avatars;
+}
+std::vector<std::string> cached_weapons() {
+    std::lock_guard lk{g_disk.m};
+    return g_disk.weapons;
+}
+void request_relist() {
+    {
+        std::lock_guard lk{g_disk.m};
+        g_disk.relist = true;
+    }
+    g_disk.cv.notify_one();
+}
+
 // ----------------------------------------------------------------------------------------------
 // State
 // ----------------------------------------------------------------------------------------------
@@ -334,6 +393,7 @@ struct State {
     int settle_frames{0};
     uint64_t settle_skeleton_id{0};
     int cam_miss{0};
+    uint64_t seen_skeleton_id{0}; // the picture was visible since this skeleton (load) appeared
     int cam_debug_tick{0};
     json cam_debug;
 
@@ -451,19 +511,9 @@ void write_status() {
     json s;
     s["version"] = kVersion;
     s["settings_rev"] = g->settings_rev;
-    // the avatars folder is listed at most every few seconds (disk access)
-    {
-        static std::vector<std::string> avatars, weapons;
-        static ULONGLONG listed_at = 0;
-        const ULONGLONG now = GetTickCount64();
-        if (listed_at == 0 || now - listed_at > 4000) {
-            avatars = list_avatars();
-            weapons = list_weapons();
-            listed_at = now;
-        }
-        s["avatars"] = avatars;
-        s["weapons"] = weapons;
-    }
+    // the folders are listed by the disk thread every few seconds
+    s["avatars"] = cached_avatars();
+    s["weapons"] = cached_weapons();
     s["avatar_file"] = g->avatar.file;
     s["weapon_file"] = g->weapon.file;
     s["weapon_loading"] = g->weapon_is_loading;
@@ -491,8 +541,11 @@ void write_status() {
     s["hidden_meshes"] = g->hider.hidden_count();
     s["hide_method"] = g->hider.method();
     {
-        char b[160];
-        std::snprintf(b, sizeof b, "whole scene %.0f ms (once per load), the hunter's own parts %.1f ms (every 5 s)", g->hider.scene_scan_ms(),
+        char b[260];
+        std::snprintf(b, sizeof b,
+                      "first search %.0f ms (once per load; %d parts found on the player object, scene-wide search %s), "
+                      "re-check of the hunter's own parts %.1f ms (every 5 s)",
+                      g->hider.scene_scan_ms(), g->hider.hierarchy_hidden(), g->hider.scene_search_skipped() ? "not needed" : "done",
                       g->hider.player_scan_ms());
         s["hunter_parts_search"] = b;
     }
@@ -569,7 +622,16 @@ void write_status() {
     static std::string last;
     if (text == last) return;
     last = text;
-    write_file_atomic(g_data_dir / "status.json", text);
+    if (!g_disk_started) {
+        write_file_atomic(g_data_dir / "status.json", text);
+        return;
+    }
+    {
+        std::lock_guard lk{g_disk.m};
+        g_disk.status_text = std::move(text);
+        g_disk.status_pending = true;
+    }
+    g_disk.cv.notify_one();
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -603,10 +665,11 @@ void update_avatar_loading() {
     auto& st = *g;
     // choose the avatar file
     std::string want = st.settings.avatar;
-    if (want.empty() || !fs::exists(g_avatar_dir / from_utf8(want))) {
-        const auto list = list_avatars();
-        want = list.empty() ? std::string{} : list.front();
+    {
+        const auto list = cached_avatars(); // no disk access on the game thread
+        if (want.empty() || std::find(list.begin(), list.end(), want) == list.end()) want = list.empty() ? std::string{} : list.front();
     }
+    if (st.settings.reload != st.requested_reload) request_relist();
 
     if (st.is_loading) {
         if (st.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -719,13 +782,12 @@ void place_weapons(const SourcePose& pose, std::vector<Mat4>& palette) {
     std::memset(zero.m, 0, sizeof(zero.m));
     Mat4 w[2]{zero, zero};
     WeaponPose wp[2];
-    const bool wanted = st.weapon.model && st.gpu_ready_weapon_id.load() == st.weapon.id && !st.settings.show_weapons &&
-                        st.settings.hide_hunter && st.hidden_applied;
+    const bool wanted = st.weapon.model && st.gpu_ready_weapon_id.load() == st.weapon.id && st.settings.hide_hunter && st.hidden_applied;
     const int found = wanted ? st.hider.read_weapons(wp) : 0;
     if (!st.weapon.model) {
         st.weapon_parts = "no weapon model chosen";
-    } else if (st.settings.show_weapons || !st.settings.hide_hunter) {
-        st.weapon_parts = "not used: the hunter's own weapon is shown (untick \"Show the hunter's weapon\")";
+    } else if (!st.settings.hide_hunter) {
+        st.weapon_parts = "not used: \"Hide the hunter's own model\" is off";
     } else if (st.gpu_ready_weapon_id.load() != st.weapon.id) {
         st.weapon_parts = "preparing the weapon model on the GPU";
     } else if (!st.hidden_applied) {
@@ -735,25 +797,31 @@ void place_weapons(const SourcePose& pose, std::vector<Mat4>& palette) {
         for (const auto& n : st.hider.weapon_names()) st.weapon_parts += (st.weapon_parts.empty() ? "" : ", ") + n;
     }
     if (found > 0) {
-        // the player's adjustment for this weapon model: main hand (x, y, z, rx, ry, rz), offhand (lx ... lrz; each
-        // falls back to the main hand's value until set), and one size for both
+        // the player's adjustment for this weapon model. Rotation: a quaternion built by the menu from turns about
+        // the model's own axes (qx, qy, qz, qw); older settings with angles (rx, ry, rz) still work. Movement is
+        // along the model's own (turned) axes. The offhand has its own values ("l" prefix); without them it uses the
+        // main hand's. One size for both.
         Mat4 adjust[2];
         {
             json a = json::object();
             if (st.settings.weapon_adjust.contains(st.weapon.file) && st.settings.weapon_adjust[st.weapon.file].is_object())
                 a = st.settings.weapon_adjust[st.weapon.file];
-            auto num = [&](const std::string& k, float d) { return a.contains(k) && a[k].is_number() ? a[k].get<float>() : d; };
+            auto has = [&](const std::string& k) { return a.contains(k) && a[k].is_number(); };
+            auto num = [&](const std::string& k, float d) { return has(k) ? a[k].get<float>() : d; };
             const float scale = std::clamp(num("scale", 1.0f), 0.01f, 100.0f);
             const float deg = 3.14159265f / 180.0f;
             for (int h = 0; h < 2; ++h) {
-                auto v = [&](const char* k) {
-                    const float main = num(k, 0.0f);
-                    return h == 0 ? main : num(std::string{"l"} + k, main);
-                };
-                const Vec3 pos = Vec3{v("x"), v("y"), v("z")} * 0.01f; // cm
-                const Quat q = Quat::axis_angle({0, 0, 1}, v("rz") * deg) * Quat::axis_angle({0, 1, 0}, v("ry") * deg) *
-                               Quat::axis_angle({1, 0, 0}, v("rx") * deg);
-                adjust[h] = Mat4::translation(pos) * Mat4::rotation(q) * Mat4::scale(scale);
+                const std::string pre = (h == 1 && (has("lqw") || has("lx") || has("ly") || has("lz") || has("lrx") || has("lry") || has("lrz")))
+                                            ? "l" : "";
+                Quat q = Quat::identity();
+                if (has(pre + "qw")) {
+                    q = normalize(Quat{num(pre + "qx", 0), num(pre + "qy", 0), num(pre + "qz", 0), num(pre + "qw", 1)});
+                } else {
+                    q = Quat::axis_angle({0, 0, 1}, num(pre + "rz", 0) * deg) * Quat::axis_angle({0, 1, 0}, num(pre + "ry", 0) * deg) *
+                        Quat::axis_angle({1, 0, 0}, num(pre + "rx", 0) * deg);
+                }
+                const Vec3 pos = Vec3{num(pre + "x", 0), num(pre + "y", 0), num(pre + "z", 0)} * 0.01f; // cm
+                adjust[h] = Mat4::rotation(q) * Mat4::translation(pos) * Mat4::scale(scale);
             }
         }
         const auto& map = st.retargeter.map();
@@ -1065,8 +1133,9 @@ void on_begin_rendering() {
 
         const CameraSnapshot cam = read_camera();
         if (!cam.valid) {
+            // (cutscene cameras and the like) the avatar is not drawn, but the hunter stays hidden and everything
+            // stays loaded, so the avatar is back at once
             set_stage("Game camera not found");
-            restore_hunter();
             push_frame(FrameData{});
             return;
         }
@@ -1176,11 +1245,17 @@ void on_begin_rendering() {
                 st.scene_visible = false;
                 st.bright_frames = 0;
             }
-            if (!st.scene_visible && !dark && ++st.bright_frames >= 75) st.scene_visible = true;
+            // after a load: wait a moment for the picture; later dark moments (cutscene fades, menus) only pause
+            // the drawing, so the avatar is back after a few frames
+            const bool seen = st.seen_skeleton_id == st.hunter.skeleton_id();
+            if (!st.scene_visible && !dark && ++st.bright_frames >= (seen ? 5 : 75)) st.scene_visible = true;
+            if (st.scene_visible) st.seen_skeleton_id = st.hunter.skeleton_id();
         }
 
-        // Only hide the hunter once the avatar can actually be drawn.
-        if (gpu_ready && st.settings.hide_hunter && st.scene_visible) {
+        // Only hide the hunter once the avatar can actually be drawn. Once the picture was visible after a load,
+        // the hunter stays hidden through dark moments (no swapping back and forth).
+        const bool may_hide = st.scene_visible || st.seen_skeleton_id == st.hunter.skeleton_id();
+        if (gpu_ready && st.settings.hide_hunter && may_hide) {
             st.hider.set_keep_patterns(st.settings.keep_visible);
             st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
             st.hider.set_show_weapons(st.settings.show_weapons);
@@ -1189,7 +1264,7 @@ void on_begin_rendering() {
             st.hidden_applied = true;
         } else {
             restore_hunter();
-            if (st.settings.hide_hunter && !st.scene_visible) {
+            if (st.settings.hide_hunter && !may_hide) {
                 // loading screen / fade: do the slow search for the hunter's parts now, not once the game is visible
                 Timed t{"hunter parts search (loading screen)"};
                 st.hider.set_keep_patterns(st.settings.keep_visible);
@@ -1506,10 +1581,14 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
     std::error_code ec;
     fs::create_directories(g_avatar_dir, ec);
     fs::create_directories(g_weapon_dir, ec);
+    g_disk.avatars = list_avatars();
+    g_disk.weapons = list_weapons();
 
     g = new State();
     poll_settings(true);
-    write_status();
+    write_status(); // written at once: the disk thread starts below
+    g_disk_started = true;
+    std::thread(disk_thread).detach();
 
     const auto* f = param->functions;
     f->on_pre_application_entry("BeginRendering", on_begin_rendering);

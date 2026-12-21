@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/math.hpp"
@@ -95,8 +96,13 @@ public:
     // How long the last searches took (status.json)
     double scene_scan_ms() const { return m_scene_scan_ms; }
     double player_scan_ms() const { return m_player_scan_ms; }
-    // Restores everything hidden by apply()
+    // Shows everything hidden by apply() again (keeps what was found: hiding again needs no search)
     void restore();
+    // restore() and drop everything found (new player object)
+    void forget();
+    // how many of the hunter's parts were found in the player's own objects, and whether the scene search was skipped
+    int hierarchy_hidden() const { return m_hierarchy_hidden; }
+    bool scene_search_skipped() const { return m_scene_skipped; }
 
     // Names of mesh-carrying game objects found under the player, with their hidden state (for the UI / logs)
     const std::vector<std::pair<std::string, bool>>& last_scan() const { return m_scan_names; }
@@ -127,6 +133,14 @@ private:
     void* m_scanned_for{nullptr};
     int m_frames_since_scan{0};
     bool m_need_hide{false};
+    struct GoInfo {
+        std::string name;
+        void* mesh{nullptr};
+        int joints{0}; // 0: none, 1: its own (weapon...), 2: the hunter's body joints
+    };
+    std::unordered_map<void*, GoInfo> m_go_cache;
+    int m_hierarchy_hidden{0};
+    bool m_scene_skipped{false};
     double m_scene_scan_ms{0}, m_player_scan_ms{0};
     size_t m_check_index{0};
     bool m_reapply_every_frame{false};

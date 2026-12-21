@@ -336,36 +336,46 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
     std::vector<Entry> found;
     std::vector<std::pair<void*, std::string>> weapons;
     m_scan_names.clear();
+    // What each game object is (mesh, name, which joints its mesh uses) is looked up once and kept: reading the
+    // joint names of every mesh again on each rescan is what made the rescan slow. The name is read again to catch
+    // a destroyed object whose address was reused (equipment changes).
+    static REFrameworkMethodHandle go_get_name = re::find_method("via.GameObject", "get_Name");
     auto add_go = [&](void* go) {
         if (!re::is_managed(go) || mesh_type == nullptr) return;
-        void* mesh = re::call(go, "getComponent(System.Type)", mesh_type).ptr();
-        if (!re::is_managed(mesh)) return;
+        const std::string name = re::read_string((go_get_name ? re::invoke(go_get_name, go) : re::call(go, "get_Name")).ptr());
+        auto it = m_go_cache.find(go);
+        if (it == m_go_cache.end() || it->second.name != name) {
+            GoInfo info;
+            info.name = name;
+            info.mesh = re::call(go, "getComponent(System.Type)", mesh_type).ptr();
+            if (!re::is_managed(info.mesh)) info.mesh = nullptr;
+            if (info.mesh) {
+                // Body parts (armor, face, hair) are skinned to the hunter's body joints; a weapon has its own
+                // joints (or none). MH Rise weapon objects are named after the weapon type, e.g. DB_R085.
+                void* tr = re::call(go, "get_Transform").ptr();
+                void* joints = re::is_managed(tr) ? re::invoke(jm.transform_get_joints, tr).ptr() : nullptr;
+                const int nj = re::array_count(joints);
+                bool body = false;
+                for (int i = 0; i < nj && !body; ++i) {
+                    const std::string jn = re::read_string(re::invoke(jm.get_name, re::array_element(joints, i)).ptr());
+                    body = jn == "Waist_00" || jn == "Spine_01" || jn == "Head_00" || jn == "Neck_00" || jn == "L_Leg_00" ||
+                           jn == "R_Leg_00" || jn == "L_Arm_01" || jn == "R_Arm_01";
+                }
+                info.joints = nj == 0 ? 0 : body ? 2 : 1;
+            }
+            it = m_go_cache.insert_or_assign(go, info).first;
+        }
+        const GoInfo& info = it->second;
+        void* mesh = info.mesh;
+        if (mesh == nullptr || !re::is_managed(mesh)) return;
         for (const auto& f : found)
             if (f.mesh == mesh) return;
-        const std::string name = re::read_string(re::call(go, "get_Name").ptr());
         const std::string lname = lower(name);
         bool keep = false;
         for (const auto& k : m_keep) {
             if (!k.empty() && lname.find(k) != std::string::npos) keep = true;
         }
-        if (m_show_weapons && !keep) {
-            // Body parts (armor, face, hair) are skinned to the hunter's body joints; a weapon has its own joints
-            // (or none). MH Rise weapon objects are named after the weapon type, e.g. DB_R085 for dual blades.
-            void* tr = re::call(go, "get_Transform").ptr();
-            void* joints = re::is_managed(tr) ? re::invoke(jm.transform_get_joints, tr).ptr() : nullptr;
-            const int nj = re::array_count(joints);
-            bool body = false;
-            for (int i = 0; i < nj && !body; ++i) {
-                const std::string jn = re::read_string(re::invoke(jm.get_name, re::array_element(joints, i)).ptr());
-                body = jn == "Waist_00" || jn == "Spine_01" || jn == "Head_00" || jn == "Neck_00" || jn == "L_Leg_00" ||
-                       jn == "R_Leg_00" || jn == "L_Arm_01" || jn == "R_Arm_01";
-            }
-            if (nj > 0) {
-                keep = !body;
-            } else if (is_weapon_name(lname)) {
-                keep = true;
-            }
-        }
+        if (m_show_weapons && !keep) keep = info.joints == 1 || (info.joints == 0 && is_weapon_name(lname));
         if (is_weapon_name(lname)) weapons.push_back({go, lname});
         found.push_back({mesh, !keep});
         m_scan_names.emplace_back(name, !keep);
@@ -387,8 +397,19 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
     };
     visit(root_tr, 0);
 
-    // 2) body-part objects elsewhere in the scene that sit exactly on the player with their own full skeleton
-    // (expensive: walks every mesh in the scene, so only done when the player appears and once a minute)
+    // 2) body-part objects elsewhere in the scene that sit exactly on the player with their own full skeleton.
+    // Very slow (every mesh in the scene, seconds in big areas), so only for a new player and only when the player's
+    // own objects did not hold the body (MH Rise keeps body, arms, waist, legs and head under the player).
+    int body_found = 0;
+    for (const auto& f : found) body_found += f.hide ? 1 : 0;
+    m_hierarchy_hidden = body_found;
+    if (include_scene && body_found >= 2) {
+        m_scene_gos.clear();
+        m_scene_skipped = true;
+        include_scene = false;
+    } else if (include_scene) {
+        m_scene_skipped = false;
+    }
     if (include_scene) {
         std::vector<void*> extra;
         scan_scene(player_pos, extra);
@@ -498,7 +519,7 @@ static double ms_since(const LARGE_INTEGER& t0) {
 // once per player object (after a load), ideally while the loading screen is still up (prepare()).
 bool MeshHider::scan_new_player(void* go, const Vec3& player_pos) {
     if (go == m_scanned_for) return false;
-    restore();
+    forget();
     m_scanned_for = go;
     m_frames_since_scan = 0;
     LARGE_INTEGER t0;
@@ -543,14 +564,25 @@ void MeshHider::apply(void* go, const Vec3& player_pos) {
     }
 }
 
+// Shows the hunter's parts again but keeps what was found, so hiding them again later is instant (no search).
 void MeshHider::restore() {
+    bool any = false;
     for (auto& e : m_entries) {
-        if (e.hide && re::is_managed(e.mesh)) set_visible(e.mesh, true);
+        if (e.hide && re::is_managed(e.mesh)) {
+            set_visible(e.mesh, true);
+            any = true;
+        }
     }
+    if (any || !m_entries.empty()) m_need_hide = true;
+}
+
+void MeshHider::forget() {
+    restore();
     m_entries.clear();
     m_scene_gos.clear();
     m_weapon_gos.clear();
     m_weapon_names.clear();
+    m_go_cache.clear();
     m_scanned_for = nullptr;
     m_need_hide = false;
 }
