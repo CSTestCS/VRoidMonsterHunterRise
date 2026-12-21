@@ -35,7 +35,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.5.0";
+constexpr const char* kVersion = "1.5.1";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -211,7 +211,7 @@ std::vector<std::string> list_files(const fs::path& dir, const char* want_ext) {
         auto ext = it->path().extension().native();
         for (auto& c : ext) c = static_cast<std::remove_reference_t<decltype(c)>>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
         bool match = ext.size() == std::strlen(want_ext);
-        for (size_t i = 0; match && i < ext.size(); ++i) match = ext[i] == (decltype(ext[i]))want_ext[i];
+        for (size_t i = 0; match && i < ext.size(); ++i) match = (unsigned)ext[i] == (unsigned)(unsigned char)want_ext[i];
         if (match) {
             try {
                 out.push_back(utf8(it->path().filename()));

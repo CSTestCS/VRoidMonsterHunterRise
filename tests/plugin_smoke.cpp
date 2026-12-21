@@ -26,6 +26,14 @@ static void log_fn(const char* fmt, ...) {
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
+    // a file of each kind for the menu lists (contents do not matter: the lists only look at the names)
+    CreateDirectoryA("reframework", nullptr);
+    CreateDirectoryA("reframework\\data", nullptr);
+    CreateDirectoryA("reframework\\data\\VRoidAvatar", nullptr);
+    CreateDirectoryA("reframework\\data\\VRoidAvatar\\avatars", nullptr);
+    CreateDirectoryA("reframework\\data\\VRoidAvatar\\weapons", nullptr);
+    std::ofstream("reframework\\data\\VRoidAvatar\\avatars\\smoke_test.vrm") << "x";
+    std::ofstream("reframework\\data\\VRoidAvatar\\weapons\\smoke_test.FBX") << "x";
     HMODULE dll = LoadLibraryA(argv[1]);
     if (!dll) {
         std::printf("FAIL: LoadLibrary %lu\n", GetLastError());
@@ -96,6 +104,11 @@ int main(int argc, char** argv) {
     std::stringstream ss;
     ss << f.rdbuf();
     std::printf("status.json:\n%s\n", ss.str().c_str());
+    // the menu lists: every .vrm in avatars and .fbx in weapons (the test folder has smoke_test.vrm / smoke_test.FBX)
+    const std::string text = ss.str();
+    const bool lists_ok = text.find("\"smoke_test.vrm\"") != std::string::npos && text.find("\"smoke_test.FBX\"") != std::string::npos;
+    std::printf("avatar and weapon lists %s\n", lists_ok ? "ok" : "FAIL: files missing from the menu lists");
+    if (!lists_ok) return 1;
     std::ifstream s("reframework\\data\\VRoidAvatar\\settings.json");
     std::printf("settings.json %s\n", s ? "present" : "MISSING");
     return 0;
