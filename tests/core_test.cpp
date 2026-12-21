@@ -172,7 +172,6 @@ int main(int argc, char** argv) {
     std::printf("  base scale %.3f\n", rt.base_scale());
 
     RetargetSettings settings;
-    settings.hand_ik = 0.0f; // the direction checks below compare plain pose transfer; arm IK is tested separately
     const Vec3 root_pos{10, 2, -5};
     const Quat root_rot = Quat::axis_angle({0, 1, 0}, 0.6f);
     std::vector<Mat4> pal;
@@ -257,36 +256,6 @@ int main(int argc, char** argv) {
         (void)a_head;
     }
     if (!out_prefix.empty()) render_ppm(m, pal, out_prefix + "_posed.ppm", root_rot, root_pos);
-
-    // Arm IK: with hand_ik the avatar's wrists reach the hunter's wrists (weapon grip); hand rotation unchanged
-    {
-        Retargeter ik = rt;
-        RetargetSettings si = settings;
-        si.hand_ik = 1.0f;
-        std::vector<Mat4> pi;
-        ik.update(posed, si, pi);
-        for (int side = 0; side < 2; ++side) {
-            const HumanBone hb = side ? HumanBone::RightHand : HumanBone::LeftHand;
-            const HumanBone ub = side ? HumanBone::RightUpperArm : HumanBone::LeftUpperArm;
-            const Vec3 target = src_pos(posed, side ? "R_Hand" : "L_Hand");
-            const Vec3 wrist = ik.node_world()[m.bone(hb)].get_translation();
-            const Vec3 shoulder = ik.node_world()[m.bone(ub)].get_translation();
-            const float reach = length(ik.node_world()[m.bone(side ? HumanBone::RightLowerArm : HumanBone::LeftLowerArm)].get_translation() - shoulder) +
-                                length(wrist - ik.node_world()[m.bone(side ? HumanBone::RightLowerArm : HumanBone::LeftLowerArm)].get_translation());
-            const float err_ik = length(wrist - target);
-            const float err_fk = length(node_pos(hb) - target);
-            std::printf("  arm IK %s: wrist %.1f cm from the hunter's (without IK %.1f cm)\n", side ? "right" : "left", err_ik * 100, err_fk * 100);
-            if (length(target - shoulder) < reach * 0.98f) CHECK(err_ik < 0.01f, "arm IK misses the hunter's wrist");
-            // hand orientation is the hunter's either way
-            const Vec3 hx_ik = normalize(ik.node_world()[m.bone(hb)].transform_dir({1, 0, 0}));
-            const Vec3 hx_fk = normalize(rt.node_world()[m.bone(hb)].transform_dir({1, 0, 0}));
-            CHECK(angle_deg(hx_ik, hx_fk) < 0.5f, "arm IK changed the hand rotation");
-            // bone lengths kept
-            const float l_ik = length(wrist - ik.node_world()[m.bone(side ? HumanBone::RightLowerArm : HumanBone::LeftLowerArm)].get_translation());
-            const float l_fk = length(node_pos(hb) - node_pos(side ? HumanBone::RightLowerArm : HumanBone::LeftLowerArm));
-            CHECK(std::fabs(l_ik - l_fk) < 1e-3f, "arm IK stretched the forearm");
-        }
-    }
 
     // Height slider: hunter scaled 1.1 -> avatar becomes 1.1x taller
     {

@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <vector>
 
 extern "C" {
 #include "../../third_party/reframework/API.h"
@@ -52,17 +51,6 @@ inline InvokeResult invoke(REFrameworkMethodHandle m, void* thisptr, void* arg0)
 // Calls a method by name on a managed object (looked up on the object's runtime type).
 InvokeResult call(void* obj, const char* method);
 InvokeResult call(void* obj, const char* method, void* arg0);
-InvokeResult call_args(void* obj, const char* method, void** args, unsigned int nargs);
-
-// Instance fields of a managed object's type and its parent types (TDB reflection).
-struct FieldInfo {
-    REFrameworkFieldHandle handle;
-    std::string name;
-    std::string type_name;
-    bool value_type_owner; // declared on a value type
-};
-std::vector<FieldInfo> instance_fields(void* managed);
-void* field_data(const FieldInfo& f, void* obj); // pointer to the field's data inside obj
 
 bool is_managed(void* p);
 REFrameworkTypeDefinitionHandle type_of(void* managed);

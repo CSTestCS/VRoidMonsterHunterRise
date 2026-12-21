@@ -1,5 +1,4 @@
 #include "game.hpp"
-#include "ui_capture.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -311,12 +310,6 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         if (!re::is_managed(mesh)) return;
         for (const auto& f : found)
             if (f.mesh == mesh) return;
-        // objects already looked at keep their decision (reading every joint name again is slow)
-        if (auto it = m_decided.find(mesh); it != m_decided.end()) {
-            found.push_back({mesh, it->second.second});
-            m_scan_names.emplace_back(it->second.first, it->second.second);
-            return;
-        }
         const std::string name = re::read_string(re::call(go, "get_Name").ptr());
         const std::string lname = lower(name);
         bool keep = false;
@@ -346,7 +339,6 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         }
         found.push_back({mesh, !keep});
         m_scan_names.emplace_back(name, !keep);
-        m_decided[mesh] = {name, !keep};
     };
 
     // 1) the player's own hierarchy
@@ -460,14 +452,12 @@ void MeshHider::apply(void* go, const Vec3& player_pos) {
     // Rescan the player's own objects every 5 s (equipment changes); the whole scene only once a minute.
     if (go != m_scanned_for || ++m_frames_since_scan > 300) {
         const bool new_player = go != m_scanned_for;
-        if (new_player) {
-            restore();
-            m_decided.clear();
-        }
+        if (new_player) restore();
         m_scanned_for = go;
         m_frames_since_scan = 0;
-        // the scene-wide search is slow (every mesh in the scene): only when the player appears (during loads)
-        scan(go, player_pos, new_player);
+        const bool scene = new_player || ++m_frames_since_scene_scan >= 12;
+        if (scene) m_frames_since_scene_scan = 0;
+        scan(go, player_pos, scene);
         reapply = true;
     } else if (!m_entries.empty()) {
         // Check one hidden mesh per frame; if the game showed it again, hide everything again (and from now on
@@ -651,7 +641,7 @@ ID3D12Resource* as_color_resource(uintptr_t candidate, uint32_t bw, uint32_t bh)
 
 // via.render.TargetState -> first render target view -> texture -> native resource. The layouts differ between
 // engine versions, so the pointers are searched (each step validated) instead of read at fixed offsets.
-ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh, uintptr_t* rtv_out = nullptr) {
+ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh) {
     if (ts == nullptr || !re::readable(ts, 0x40)) return nullptr;
     auto from_texture = [&](uintptr_t tex) -> ID3D12Resource* {
         if (!re::readable((void*)tex, 0x40)) return nullptr;
@@ -679,10 +669,7 @@ ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh, uintptr
         for (int off = 0x08; off <= 0x100; off += 8) {
             uintptr_t tex = 0;
             if (!re::safe_read(rtv + off, tex) || tex == 0) continue;
-            if (auto r = from_texture(tex)) {
-                if (rtv_out) *rtv_out = rtv;
-                return r;
-            }
+            if (auto r = from_texture(tex)) return r;
         }
     }
     return nullptr;
@@ -877,187 +864,86 @@ void SceneDepthFinder::update(uint32_t bw, uint32_t bh) {
 void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Resource* rejected) {
     if (rejected && std::find(m_rejected.begin(), m_rejected.end(), rejected) == m_rejected.end()) {
         m_rejected.push_back(rejected);
-        m_cooldown = 0; // choose another one now
+        m_cooldown = 0; // look for another one now
     }
-    if (layer != m_layer) {
-        m_rejected.clear();
-        m_layer = layer;
-    }
-
-    // The overlay (UI) layers are searched a few pointers per frame: their image (before the UI is drawn on the
-    // screen, or the UI on its own) is not a reflected property.
-    if (m_overlays.empty() || ++m_tree_age > 1800) {
-        m_tree_age = 0;
-        std::vector<void*> layers;
-        if (void* root = find_root_layer()) {
-            int budget = 4096;
-            collect_layers(root, "via.render.layer.Overlay", 0, layers, budget);
-            budget = 4096;
-            collect_layers(root, "via.render.layer.Output", 0, layers, budget);
-        }
-        if (layers != m_overlays) {
-            m_overlays = layers;
-            m_scan_layer = 0;
-            m_scan_off = 0;
-            m_scan_hits.clear();
-            m_scanned = false;
-        }
-    }
-    for (int step = 0; step < 1 && !m_scanned && !m_overlays.empty(); ++step) {
-        if (m_scan_layer >= m_overlays.size()) {
-            m_scanned = true;
-            m_cooldown = 0;
-            break;
-        }
-        void* l = m_overlays[m_scan_layer];
-        uintptr_t p = 0;
-        if (re::is_managed(l) && re::safe_read((uintptr_t)l + m_scan_off, p) && p && p != (uintptr_t)l) {
-            if (resolve_target_state((void*)p, bw, bh) != nullptr) m_scan_hits.push_back({l, m_scan_off});
-        }
-        m_scan_off += 8;
-        if (m_scan_off >= 0x400) {
-            m_scan_off = 0;
-            ++m_scan_layer;
-        }
-    }
-
     if (m_cooldown > 0) {
         --m_cooldown;
         return;
     }
     m_cooldown = 60;
-
+    if (layer != m_layer) m_rejected.clear();
+    m_layer = layer;
+    ID3D12Resource* found = nullptr;
+    std::string where;
+    std::string tried;
+    // The finished game image before the UI is drawn: the Output layer's "OutputTarget" (tone mapped, where the
+    // GUI layers draw afterwards). The scene layer's targets come last: they are usually HDR (before tone mapping).
+    std::vector<void*> outputs;
+    if (void* root = find_root_layer()) {
+        int budget = 4096;
+        collect_layers(root, "via.render.layer.Output", 0, outputs, budget);
+    }
     struct Cand {
-        ID3D12Resource* res;
-        std::string label;
+        void* layer;
+        const char* layer_name;
+        const char* prop;
     };
     std::vector<Cand> cands;
-    auto add = [&](void* ts, const std::string& label) {
-        if (ID3D12Resource* r = resolve_target_state(ts, bw, bh)) {
-            for (const auto& c : cands)
-                if (c.res == r) return;
-            const auto d = r->GetDesc();
-            cands.push_back({r, label + " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " +
-                                    std::to_string((int)d.Format)});
-        }
-    };
-    int oi = 0;
-    for (void* o : m_overlays) {
-        ++oi;
-        if (!re::is_managed(o)) continue;
-        const bool is_output = re::is_a(o, "via.render.layer.Output");
-        const std::string name = std::string{is_output ? "Output" : "Overlay"} + "#" + std::to_string(oi);
-        for (const char* prop : {"OutputTarget", "MainTarget", "TargetState"}) {
-            void* ts = nullptr;
-            if (re::get_reflection_property(o, prop, &ts, sizeof(ts)) && ts) add(ts, name + "." + prop);
-        }
+    for (void* o : outputs) {
+        for (const char* p : {"OutputTarget", "LDRTarget", "OutputTargetState"}) cands.push_back({o, "Output", p});
     }
-    for (const auto& h : m_scan_hits) {
-        uintptr_t p = 0;
-        if (!re::is_managed(h.first) || !re::safe_read((uintptr_t)h.first + h.second, p) || !p) continue;
-        int idx = 0;
-        for (size_t i = 0; i < m_overlays.size(); ++i)
-            if (m_overlays[i] == h.first) idx = (int)i + 1;
-        char off[16];
-        std::snprintf(off, sizeof off, "+0x%x", (unsigned)h.second);
-        add((void*)p, std::string{re::is_a(h.first, "via.render.layer.Output") ? "Output" : "Overlay"} + "#" + std::to_string(idx) + off);
+    if (layer != nullptr) {
+        for (const char* p : {"OutputTarget", "LDRTarget", "LDRPostProcessTarget", "PostMainTarget"}) cands.push_back({layer, "Scene", p});
     }
-    if (layer != nullptr && re::is_managed(layer)) {
-        for (const char* prop : {"OutputTarget", "LDRTarget", "PostMainTarget"}) {
-            void* ts = nullptr;
-            if (re::get_reflection_property(layer, prop, &ts, sizeof(ts)) && ts) add(ts, std::string{"Scene."} + prop);
-        }
-    }
-
-    ID3D12Resource* found = nullptr;
-    std::string where, tried;
     for (const auto& c : cands) {
-        if (std::find(m_rejected.begin(), m_rejected.end(), c.res) != m_rejected.end()) {
-            tried += c.label + " (did not work); ";
+        if (!re::is_managed(c.layer)) continue;
+        void* ts = nullptr;
+        if (!re::get_reflection_property(c.layer, c.prop, &ts, sizeof(ts)) || ts == nullptr) continue; // no such property
+        std::string label = std::string{c.layer_name} + "." + c.prop;
+        ID3D12Resource* r = resolve_target_state(ts, bw, bh);
+        if (r == nullptr) {
+            tried += label + ": no screen-sized image; ";
             continue;
         }
-        const auto f = c.res->GetDesc().Format;
-        const bool hdr = f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
-                         f == DXGI_FORMAT_R32G32B32A32_FLOAT;
-        if (hdr) {
-            tried += c.label + " (HDR); ";
+        const auto d = r->GetDesc();
+        label += " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
+        if (std::find(m_rejected.begin(), m_rejected.end(), r) != m_rejected.end()) {
+            tried += label + " (rejected); ";
             continue;
         }
-        if (found == nullptr) {
-            found = c.res;
-            where = c.label;
-        } else {
-            tried += c.label + " (next); ";
+        if (d.Format == DXGI_FORMAT_R11G11B10_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS || d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+            tried += label + " (HDR, kept as last resort); ";
+            if (found == nullptr) {
+                found = r;
+                where = label;
+            }
+            continue;
         }
+        found = r;
+        where = label;
+        break;
     }
+    m_tried = std::to_string(outputs.size()) + " output layer(s); " + tried;
     if (found != m_resource) {
         if (m_resource) m_resource->Release();
         m_resource = found;
         if (m_resource) m_resource->AddRef();
-        if (found) re::log_info("UI layering: trying %s", where.c_str());
-    }
-    // nothing to choose from: look again only rarely (the search reads a lot of memory)
-    m_cooldown = found ? 600 : (m_scanned ? 1800 : 240);
-    m_status = (found ? "using " + where : std::string{"nothing usable found"}) + " [" + std::to_string(m_overlays.size()) +
-               " UI/output layers" + (m_scanned ? "" : ", still searching") + "; " + tried + "]";
-}
-
-// ------------------------------------------------------------------------------------------------
-// Screen buffer <-> render target view handle (for the HUD capture)
-// ------------------------------------------------------------------------------------------------
-void UiCaptureMapper::update(uint32_t bw, uint32_t bh) {
-    if (--m_cooldown > 0) return;
-    const int mapped = uicap::mapped_count();
-    m_cooldown = mapped >= 2 ? 300 : 20;
-    if (m_layers.empty() || ++m_age > 30) {
-        m_age = 0;
-        m_layers.clear();
-        if (void* root = find_root_layer()) {
-            int budget = 4096;
-            collect_layers(root, "via.render.layer.Output", 0, m_layers, budget);
+        if (found) {
+            const auto d = found->GetDesc();
+            re::log_info("Scene image before the UI: %s %ux%u format %d", where.c_str(), (unsigned)d.Width, d.Height, (int)d.Format);
         }
     }
-    const auto seen = uicap::recent_handles();
-    if (seen.empty()) {
-        m_status = "no render target binds seen yet";
-        return;
+    if (m_resource) {
+        const auto d = m_resource->GetDesc();
+        m_status = where;
+        (void)d;
+    } else {
+        m_status = "not found";
     }
-    int found = 0;
-    for (void* l : m_layers) {
-        if (!re::is_managed(l)) continue;
-        for (const char* prop : {"OutputTarget", "PresentState"}) {
-            void* ts = nullptr;
-            if (!re::get_reflection_property(l, prop, &ts, sizeof(ts)) || ts == nullptr) continue;
-            uintptr_t rtv = 0;
-            ID3D12Resource* r = resolve_target_state(ts, bw, bh, &rtv);
-            if (r == nullptr || rtv == 0) continue;
-            // the game's render target view object holds the D3D12 descriptor handle (directly or one pointer away)
-            auto match = [&](uintptr_t v) { return v != 0 && std::find(seen.begin(), seen.end(), (uint64_t)v) != seen.end(); };
-            bool ok = false;
-            for (int off = 0; off <= 0x100 && !ok; off += 8) {
-                uintptr_t v = 0;
-                if (!re::safe_read(rtv + off, v)) continue;
-                if (match(v)) {
-                    uicap::map_handle(v, r);
-                    ok = true;
-                    break;
-                }
-                if (v && re::readable((void*)v, 0x40)) {
-                    for (int o2 = 0; o2 < 0x40; o2 += 8) {
-                        uintptr_t v2 = 0;
-                        if (re::safe_read(v + o2, v2) && match(v2)) {
-                            uicap::map_handle(v2, r);
-                            ok = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            found += ok ? 1 : 0;
-        }
-    }
-    m_status = std::to_string(m_layers.size()) + " output layer(s), " + std::to_string(found) + " screen target(s) matched now; " +
-               uicap::status();
+    m_status += " [" + m_tried + "]";
+    // a good (non-HDR) image is kept for a while; otherwise look again soon (the game creates its layers late)
+    m_cooldown = (m_resource && where.find("HDR") == std::string::npos && tried.find((where + " (HDR").c_str()) == std::string::npos) ? 600 : 120;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1089,42 +975,29 @@ float luminance(const Vec3& c) { return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.
 
 } // namespace
 
-void GameSun::update(uint64_t area) {
-    bool lost = false;
-    for (void* l : m_lights)
-        if (!re::is_managed(l)) lost = true;
-    if (area != m_area || ((m_lights.empty() || lost) && m_search_cooldown-- <= 0)) {
-        m_area = area;
-        m_search_cooldown = 1800;
-        search();
-        m_cooldown = 0;
-    }
+void GameSun::update() {
     if (m_cooldown-- > 0) return;
-    m_cooldown = 30;
-    evaluate();
-}
+    m_cooldown = 240; // a scene-wide search: keep it rare
 
-void GameSun::search() {
-    m_lights.clear();
+    SunSnapshot best;
     static REFrameworkMethodHandle get_current_scene = nullptr;
     if (get_current_scene == nullptr) get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
     void* sm = re::native_singleton("via.SceneManager");
     void* type = re::system_type("via.render.DirectionalLight");
-    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) return;
+    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) {
+        m_sun = best;
+        return;
+    }
     void* scene = re::invoke(get_current_scene, sm).ptr();
-    if (!re::is_managed(scene)) return;
+    if (!re::is_managed(scene)) {
+        m_sun = best;
+        return;
+    }
     void* lights = re::call(scene, "findComponents(System.Type)", type).ptr();
     const int n = std::min(re::array_count(lights), 64);
+    float best_score = -1.0f;
     for (int i = 0; i < n; ++i) {
         void* light = re::array_element(lights, i);
-        if (re::is_managed(light)) m_lights.push_back(light);
-    }
-}
-
-void GameSun::evaluate() {
-    SunSnapshot best;
-    float best_score = -1.0f;
-    for (void* light : m_lights) {
         if (!re::is_managed(light)) continue;
         const auto en = re::call(light, "get_Enabled");
         if (en.ok && !en.boolean()) continue;

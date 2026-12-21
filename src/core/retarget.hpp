@@ -21,8 +21,6 @@ struct RetargetSettings {
     float height_offset{0.0f};   // meters, added to the avatar's vertical position
     bool match_rest_pose{true};  // bend the avatar's rest pose to the game rest pose (A-pose vs T-pose)
     bool retarget_fingers{true};
-    // 0..1: bend the avatar's arms so its wrists reach the hunter's wrists (where the weapon is held)
-    float hand_ik{1.0f};
 
     // spring bone physics (hair, skirts, accessories)
     bool physics{true};

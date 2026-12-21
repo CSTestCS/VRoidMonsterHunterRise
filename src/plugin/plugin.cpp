@@ -32,7 +32,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.2";
+constexpr const char* kVersion = "1.4.3";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -49,7 +49,6 @@ struct Settings {
     bool hide_hunter{true};
     bool hide_hunter_shadow{false};
     bool show_weapons{true};
-    bool hand_ik{true};
     bool ui_over_avatar{true};
     std::vector<std::string> keep_visible{"wp", "weapon", "insect", "bottle", "kinsect", "shell"};
     bool fingers{true};
@@ -83,7 +82,6 @@ struct Settings {
         hide_hunter = j.value("hide_hunter", hide_hunter);
         hide_hunter_shadow = j.value("hide_hunter_shadow", hide_hunter_shadow);
         show_weapons = j.value("show_weapons", show_weapons);
-        hand_ik = j.value("hand_ik", hand_ik);
         ui_over_avatar = j.value("ui_over_avatar", ui_over_avatar);
         if (j.contains("keep_visible") && j["keep_visible"].is_array()) {
             keep_visible.clear();
@@ -124,7 +122,6 @@ struct Settings {
                     {"hide_hunter", hide_hunter},
                     {"hide_hunter_shadow", hide_hunter_shadow},
                     {"show_weapons", show_weapons},
-                    {"hand_ik", hand_ik},
                     {"ui_over_avatar", ui_over_avatar},
                     {"keep_visible", keep_visible},
                     {"fingers", fingers},
@@ -258,7 +255,6 @@ struct State {
     std::vector<std::string> surface_auto;
     int surfaces_age{1000};
     SceneDepthFinder depth;
-    UiCaptureMapper ui_map;
     GameSun sun;
     Vec3 sun_dir_smoothed{0, 0, 0};
     Vec3 sun_color_smoothed{1, 1, 1};
@@ -458,7 +454,7 @@ void write_status() {
         std::lock_guard lk{g->mtx};
         s["renderer"] = g->renderer_status;
         s["avatar_check"] = g->check_status;
-        s["ui_layering"] = g->ui_status + " [" + g->ui_map.status() + "] [" + g->scene_out.status() + "]";
+        s["ui_layering"] = g->ui_status;
         {
             json mats = json::array();
             if (g->avatar.model) {
@@ -788,7 +784,6 @@ void on_begin_rendering() {
         rs.height_offset = st.settings.height_offset;
         rs.match_rest_pose = st.settings.match_rest_pose;
         rs.retarget_fingers = st.settings.fingers;
-        rs.hand_ik = st.settings.hand_ik ? 1.0f : 0.0f;
         rs.physics = st.settings.physics;
         rs.physics_inertia = st.settings.physics_inertia;
         rs.physics_gravity = st.settings.physics_gravity;
@@ -895,16 +890,8 @@ void on_begin_rendering() {
             Timed t{"depth search"};
             st.depth.update(st.bb_w.load(), st.bb_h.load());
         }
-        if (st.settings.ui_over_avatar) {
-            ID3D12Resource* rejected = nullptr;
-            {
-                std::lock_guard lk{st.mtx};
-                rejected = st.ui_rejected;
-            }
-            Timed t{"UI image search"};
-            st.scene_out.update(st.depth.layer(), st.bb_w.load(), st.bb_h.load(), rejected);
-            st.ui_map.update(st.bb_w.load(), st.bb_h.load());
-        }
+        // (The game keeps no picture without its HUD: the renderer copies one itself, see ui_capture.hpp. The search
+        // for an image the game keeps is no longer needed.)
 
         // Loading screens and fades: the game can wait on the hunter's meshes while its picture is black. Keep
         // the hunter as the game made it (and draw no avatar) until the picture has been back for a moment.
@@ -1004,7 +991,7 @@ void on_begin_rendering() {
         }
         fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
         fd.ui_mask = st.settings.ui_over_avatar;
-        fd.scene_output = st.settings.ui_over_avatar ? st.scene_out.resource() : nullptr;
+        fd.scene_output = nullptr;
         fd.occlusion = st.settings.occlusion;
         fd.brightness = st.settings.brightness;
         fd.ambient = st.settings.ambient;
@@ -1045,7 +1032,7 @@ void on_begin_rendering() {
             Vec3 color{1, 1, 1};
             if (st.settings.game_lighting) {
                 Timed t{"sun"};
-                st.sun.update(st.hunter.skeleton_id());
+                st.sun.update();
                 const auto& sun = st.sun.get();
                 if (sun.valid) {
                     dir = sun.to_light;
@@ -1136,7 +1123,7 @@ void on_present() {
         st.gpu_uploaded_id = upload_id;
     }
 
-    st.renderer.begin_present(frame.ui_mask);
+    st.renderer.begin_present(frame.ui_mask); // picks up this frame's copy of the screen from before the HUD
     {
         Timed t{"brightness check (render thread)"};
         st.renderer.measure_frame(); // before the avatar is drawn into the frame

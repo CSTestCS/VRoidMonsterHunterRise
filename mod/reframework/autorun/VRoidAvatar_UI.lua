@@ -13,7 +13,7 @@ local frame = 0
 local defaults = {
     enabled = true, avatar = "", scale = 1.0, height_offset = 0.0, brightness = 1.0, ambient = 0.25,
     shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
-    show_weapons = true, hand_ik = true, ui_over_avatar = true,
+    show_weapons = true, ui_over_avatar = true,
     match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
     toggle_key = "F7",
     game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
@@ -166,8 +166,6 @@ re.on_draw_ui(function()
         checkbox("Hide the hunter's own model", "hide_hunter")
         checkbox("Also hide the hunter's shadow", "hide_hunter_shadow", "By default the hunter's shadow stays so the avatar has a shadow")
         checkbox("Show the hunter's weapon", "show_weapons", "Keeps the weapon (and other parts not worn on the body) visible so the avatar holds it")
-        checkbox("Hands follow the hunter's hands", "hand_ik",
-            "Bends the avatar's arms so its hands are where the hunter's hands are, so it holds the weapon.\nOff: the arms copy the hunter's arm angles only.")
         local meshes = status.hunter_meshes or {}
         if #meshes > 0 and imgui.tree_node("Hunter parts (" .. #meshes .. ")") then
             for _, m in ipairs(meshes) do

@@ -3,11 +3,9 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "../core/math.hpp"
-#include "re_api.hpp"
 #include "../core/retarget.hpp"
 #include "../core/skeleton_map.hpp"
 
@@ -48,7 +46,6 @@ public:
     void set_needed_joints(const std::vector<int>& joints) { m_needed = joints; }
 
     void* game_object() const { return m_game_object; }
-    void* player() const { return m_player; }
     void* transform() const { return m_transform; }
     void* skeleton_transform() const { return m_skel_transform; }
     // What was found (for the status report)
@@ -74,20 +71,11 @@ private:
 // Hides (and restores) the hunter's own meshes, keeping weapons/kinsects etc. visible.
 class MeshHider {
 public:
-    void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) {
-        if (lowercase_substrings != m_keep) {
-            m_decided.clear();
-            m_frames_since_scan = 100000;
-        }
-        m_keep = lowercase_substrings;
-    }
+    void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) { m_keep = lowercase_substrings; }
     void set_hide_shadows(bool v) { m_hide_shadows = v; }
     // Keep meshes that are not skinned to the hunter's body (weapons, kinsect, bottles...) visible.
     void set_show_weapons(bool v) {
-        if (v != m_show_weapons) {
-            m_frames_since_scan = 100000; // rescan now
-            m_decided.clear();
-        }
+        if (v != m_show_weapons) m_frames_since_scan = 100000; // rescan now
         m_show_weapons = v;
     }
 
@@ -101,13 +89,6 @@ public:
     const std::vector<std::pair<std::string, bool>>& last_scan() const { return m_scan_names; }
     int hidden_count() const;
     const std::string& method() const { return m_method_name; }
-    // the hunter's body meshes found by the last scan (via.render.Mesh components)
-    std::vector<void*> meshes() const {
-        std::vector<void*> v;
-        for (const auto& e : m_entries)
-            if (e.hide) v.push_back(e.mesh);
-        return v;
-    }
 
 private:
     void scan(void* game_object, const Vec3& player_pos, bool include_scene);
@@ -120,7 +101,6 @@ private:
         bool hide;
     };
     std::vector<Entry> m_entries;
-    std::unordered_map<void*, std::pair<std::string, bool>> m_decided; // mesh -> (object name, hide)
     std::vector<void*> m_scene_gos;
     std::vector<std::pair<std::string, bool>> m_scan_names;
     std::vector<std::string> m_scan_kinds;
@@ -138,7 +118,6 @@ private:
 };
 
 CameraSnapshot read_camera();
-
 
 // Finds the game's scene depth buffer (used so terrain/walls/monsters can hide the avatar).
 class SceneDepthFinder {
@@ -173,26 +152,7 @@ private:
     int m_cooldown{0};
     std::vector<ID3D12Resource*> m_rejected; // compared only
     std::string m_status{"not searched yet"};
-    std::vector<void*> m_overlays;                       // UI (overlay) and output layers
-    std::vector<std::pair<void*, uint32_t>> m_scan_hits;  // (layer, offset) holding a screen-sized colour target
-    size_t m_scan_layer{0};
-    uint32_t m_scan_off{0};
-    bool m_scanned{false};
-    int m_tree_age{0};
-};
-
-// Pairs the game's swap chain buffers with the render target view handles it draws into them with (read from the
-// Output layer's render targets), so the HUD capture (ui_capture.hpp) knows which binds are the screen.
-class UiCaptureMapper {
-public:
-    void update(uint32_t backbuffer_w, uint32_t backbuffer_h);
-    const std::string& status() const { return m_status; }
-
-private:
-    std::vector<void*> m_layers;
-    int m_cooldown{0};
-    int m_age{0};
-    std::string m_status{"not started"};
+    std::string m_tried;
 };
 
 // The game's main directional light (sun / moon), read from the scene's via.render.DirectionalLight components.
@@ -207,19 +167,13 @@ struct SunSnapshot {
 
 class GameSun {
 public:
-    // Call every frame on the game thread. The scene-wide light search (slow) runs only when `area` changes (a load)
-    // or the cached lights disappear; the cached lights are re-read twice a second.
-    void update(uint64_t area);
+    // Call every frame on the game thread; rescans about once per second.
+    void update();
     const SunSnapshot& get() const { return m_sun; }
 
 private:
-    void search();
-    void evaluate();
     SunSnapshot m_sun;
-    std::vector<void*> m_lights;
-    uint64_t m_area{~0ull};
     int m_cooldown{0};
-    int m_search_cooldown{0};
 };
 
 } // namespace vam

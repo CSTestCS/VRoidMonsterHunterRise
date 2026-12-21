@@ -43,12 +43,12 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   per avatar in the menu. The presets add highlights, sheen and light wrap blended with the VRoid toon look;
   glass is drawn see-through with Fresnel reflections.
 * **UI**: MH Rise draws its HUD straight onto the swap chain buffer and keeps no picture without it.
-  `src/plugin/ui_capture.cpp` hooks `ID3D12GraphicsCommandList::OMSetRenderTargets` and, when the game
-  binds a screen buffer again later in a frame (the HUD pass), records a copy of the buffer into the
-  game's own command list. Render target view handles are matched to screen buffers through the game's
-  `via.render.layer.Output` targets. The avatar is masked where the finished frame differs from that copy.
-  Images the game keeps (`via.render.layer.Overlay` layers) are the fallback.
-* **Hands**: two-bone arm IK puts the avatar's wrists on the hunter's wrists so weapons stay in hand.
+  `src/plugin/ui_capture.cpp` hooks `ID3D12GraphicsCommandList::ResourceBarrier` and `OMSetRenderTargets`.
+  When the game moves a swap chain buffer into the render target state, every later pass in that command
+  list is a pass boundary, and the buffer is copied there (inside the game's own command list). The renderer
+  measures each copy against the finished frame and keeps the earliest one that differs only a little (the
+  HUD); the avatar is then masked where the finished frame differs from that copy. Drawing onto the buffer
+  after the mod's own drawing (REFramework's menu) is ignored.
 * **Physics**: VRM spring bones (VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`) are
   simulated with the avatar's own sphere and capsule colliders, in world space. A setting controls
   how much the hunter's travel through the world swings them.

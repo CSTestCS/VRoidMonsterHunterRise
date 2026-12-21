@@ -85,18 +85,17 @@ Also useful:
 * Avatar is hidden by everything / never hidden by walls -> toggle "Hidden behind scenery".
 * HUD / name tags drawn behind the avatar -> "Game UI in front of the avatar" (Display) must be on;
   the menu line "UI in front" says whether it works. With HDR output it is not available.
-  Since v1.4.2 the mod copies the screen itself just before the game draws its HUD (the game keeps
-  no picture without the HUD). It reads "on, screen copy before the HUD" when that works. If it
-  says anything else, please send status.json ("ui_layering" lists what was found).
+  The game keeps no picture without its HUD, so the mod copies the screen itself while the game
+  draws it, and picks the copy taken just before the HUD. The first few seconds after loading it
+  searches ("searching for the picture before the HUD"); it reads "on, screen copy before the HUD"
+  when it works. It needs the HUD on screen to find it. If it says anything else, please send
+  status.json ("ui_layering" says what the mod saw).
 * Black screen after loading into a quest -> since v1.3.1 the mod waits until the game's picture
   is back (menu line "Game picture"); the hunter is shown and the avatar not drawn until then.
 * Tight clothes flickering against the skin -> fixed in v1.3.1 (the avatar is drawn relative to
   the camera, and the scenery check compares real distances). If parts still vanish near walls,
   try "Hidden behind scenery" off to see whether the scenery check is the cause.
 * Weapon hidden together with the hunter -> Hunter > "Show the hunter's weapon".
-* Weapon not in the avatar's hands -> Hunter > "Hands follow the hunter's hands" (on by default)
-  bends the avatar's arms so its wrists reach the hunter's wrists, where the weapon is held.
-  With very short arms the hands get as close as they can.
 * Avatar the wrong size or floating after loading into a quest -> make sure Size is 1.0 and
   Height offset 0; the avatar follows the game's camera automatically since v1.3.0.
 * Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay".

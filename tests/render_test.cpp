@@ -776,17 +776,19 @@ int main(int argc, char** argv) {
             ID3D12DescriptorHeap* game_rtv = nullptr;
             D3D12_DESCRIPTOR_HEAP_DESC hd3{};
             hd3.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-            hd3.NumDescriptors = 2;
+            hd3.NumDescriptors = 4;
             g.dev->CreateDescriptorHeap(&hd3, __uuidof(ID3D12DescriptorHeap), (void**)&game_rtv);
             const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-            D3D12_CPU_DESCRIPTOR_HANDLE hs[2];
+            D3D12_CPU_DESCRIPTOR_HANDLE hs[2], hud[2]; // the HUD pass uses another view of the buffer
             for (UINT i = 0; i < 2; ++i) {
                 ID3D12Resource* b = nullptr;
                 g.sc->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&b);
                 hs[i] = game_rtv->GetCPUDescriptorHandleForHeapStart();
                 hs[i].ptr += (SIZE_T)i * inc;
+                hud[i] = hs[i];
+                hud[i].ptr += (SIZE_T)2 * inc;
                 g.dev->CreateRenderTargetView(b, nullptr, hs[i]);
-                uicap::map_handle(hs[i].ptr, b); // done by the game-thread mapper in the plugin
+                g.dev->CreateRenderTargetView(b, nullptr, hud[i]);
                 b->Release();
             }
             const UINT bi = g.sc->GetCurrentBackBufferIndex();
@@ -798,18 +800,28 @@ int main(int argc, char** argv) {
                 g.cmd->ResourceBarrier(1, &b0);
                 g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // scene / tonemap pass
                 g.cmd->ClearRenderTargetView(hs[bi], bg, 0, nullptr);
-                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // HUD pass
-                g.cmd->ClearRenderTargetView(hs[bi], white, 1, &box);
+                g.cmd->OMSetRenderTargets(1, &hud[bi], FALSE, nullptr); // HUD pass
+                g.cmd->ClearRenderTargetView(hud[bi], white, 1, &box);
                 auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
                 g.cmd->ResourceBarrier(1, &b1);
                 g.submit();
             };
             f.ui_mask = true;
-            for (int i = 0; i < 60; ++i) {
+            for (int i = 0; i < 400; ++i) {
                 game_frame_sc();
                 r.begin_present(true);
                 r.render(f);
+                // an overlay drawn onto the same buffer after the mod (like REFramework's menu)
                 g.wait();
+                g.begin();
+                auto o0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                g.cmd->ResourceBarrier(1, &o0);
+                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
+                auto o1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                g.cmd->ResourceBarrier(1, &o1);
+                g.submit();
+                g.wait();
+                uicap::next_present(); // the swap chain's other buffer is presented before this one is drawn again
             }
             ID3D12Resource* keep = g_target;
             g_target = bb;

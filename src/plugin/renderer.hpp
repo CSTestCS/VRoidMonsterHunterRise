@@ -41,7 +41,7 @@ struct FrameData {
     // avatar a surface must be to hide it
     float proj_p10{-1.0f};
     float proj_p14{-0.1f};
-    float occlusion_margin{0.02f};
+    float occlusion_margin{0.15f};
 
     // lighting from the game: the avatar is lit by the game's sun color and by light estimated from the game's own
     // frame around it (follows time of day, weather, caves, shade, fire...). Off: fixed toon lighting.
