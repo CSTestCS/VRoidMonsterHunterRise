@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include "../core/retarget.hpp"
 #include "../core/skeleton_map.hpp"
 #include "../core/vrm.hpp"
+#include "../core/fbx.hpp"
 #include "game.hpp"
 #include "re_api.hpp"
 #include "renderer.hpp"
@@ -33,7 +35,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.5";
+constexpr const char* kVersion = "1.5.0";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -68,8 +70,11 @@ struct Settings {
     float physics_inertia{0.5f};
     float physics_gravity{1.0f};
     float physics_stiffness{1.0f};
-    // materials: avatar file -> { material name -> surface preset name }
+    // materials: avatar (or weapon) file -> { material name -> surface preset name }
     json materials = json::object();
+    // weapon models (.fbx), shown instead of the hunter's weapon when "Show the hunter's weapon" is off
+    std::string weapon_model; // file name, "" = none
+    json weapon_adjust = json::object(); // weapon file -> {x, y, z (cm), rx, ry, rz (degrees), scale}
 
     void from_json(const json& j) {
         enabled = j.value("enabled", enabled);
@@ -109,6 +114,8 @@ struct Settings {
         physics_gravity = std::clamp(j.value("physics_gravity", physics_gravity), 0.0f, 5.0f);
         physics_stiffness = std::clamp(j.value("physics_stiffness", physics_stiffness), 0.0f, 5.0f);
         if (j.contains("materials")) materials = j["materials"].is_object() ? j["materials"] : json::object(); // Lua writes {} as []
+        weapon_model = j.value("weapon_model", weapon_model);
+        if (j.contains("weapon_adjust")) weapon_adjust = j["weapon_adjust"].is_object() ? j["weapon_adjust"] : json::object();
     }
 
     json to_json() const {
@@ -139,7 +146,9 @@ struct Settings {
                     {"physics_inertia", physics_inertia},
                     {"physics_gravity", physics_gravity},
                     {"physics_stiffness", physics_stiffness},
-                    {"materials", materials}};
+                    {"materials", materials},
+                    {"weapon_model", weapon_model},
+                    {"weapon_adjust", weapon_adjust}};
     }
 };
 
@@ -157,6 +166,7 @@ int vk_from_name(const std::string& n) {
 // ----------------------------------------------------------------------------------------------
 fs::path g_data_dir;   // <game>/reframework/data/VRoidAvatar
 fs::path g_avatar_dir; // <game>/reframework/data/VRoidAvatar/avatars
+fs::path g_weapon_dir; // <game>/reframework/data/VRoidAvatar/weapons
 
 std::string utf8(const fs::path& p) {
     auto u = p.u8string();
@@ -190,16 +200,19 @@ std::string read_file(const fs::path& p) {
     return ss.str();
 }
 
-std::vector<std::string> list_avatars() {
+// files with the given lowercase extension (".vrm") in a folder, sorted
+std::vector<std::string> list_files(const fs::path& dir, const char* want_ext) {
     std::vector<std::string> out;
     std::error_code ec;
-    for (auto it = fs::directory_iterator(g_avatar_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
         std::error_code fec;
         if (!it->is_regular_file(fec)) continue;
         // compare in the native (wide) encoding: narrow conversion fails for non-ASCII names
         auto ext = it->path().extension().native();
         for (auto& c : ext) c = static_cast<std::remove_reference_t<decltype(c)>>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
-        if (ext.size() == 4 && ext[0] == '.' && ext[1] == 'v' && ext[2] == 'r' && ext[3] == 'm') {
+        bool match = ext.size() == std::strlen(want_ext);
+        for (size_t i = 0; match && i < ext.size(); ++i) match = ext[i] == (decltype(ext[i]))want_ext[i];
+        if (match) {
             try {
                 out.push_back(utf8(it->path().filename()));
             } catch (...) {
@@ -209,6 +222,8 @@ std::vector<std::string> list_avatars() {
     std::sort(out.begin(), out.end());
     return out;
 }
+std::vector<std::string> list_avatars() { return list_files(g_avatar_dir, ".vrm"); }
+std::vector<std::string> list_weapons() { return list_files(g_weapon_dir, ".fbx"); }
 
 // ----------------------------------------------------------------------------------------------
 // State
@@ -216,6 +231,12 @@ std::vector<std::string> list_avatars() {
 struct LoadedAvatar {
     std::string file;
     std::shared_ptr<VrmModel> model;
+    uint64_t id{0};
+};
+
+struct LoadedWeapon {
+    std::string file;
+    std::shared_ptr<WeaponModel> model;
     uint64_t id{0};
 };
 
@@ -234,6 +255,17 @@ struct State {
     LoadedAvatar avatar;
     std::string load_error;
     uint64_t next_avatar_id{1};
+    // weapon model loading (game thread)
+    std::string requested_weapon;
+    int requested_weapon_reload{-1};
+    std::future<LoadedWeapon> weapon_loading;
+    bool weapon_is_loading{false};
+    LoadedWeapon weapon;
+    std::string weapon_error;
+    std::vector<SurfacePreset> weapon_surfaces;
+    std::vector<std::string> weapon_surface_names, weapon_surface_auto;
+    int weapon_bone[2]{-1, -1}; // human bone each weapon copy follows
+    std::string weapon_parts;   // what was found in the game (status)
 
     // retargeting
     Hunter hunter;
@@ -268,12 +300,17 @@ struct State {
 
     // shared with the render thread
     std::mutex mtx;
+    std::recursive_mutex render_mtx; // the renderer: present callback and drawing before the HUD
+    std::atomic<bool> ui_on{false};  // "UI in front of the avatar" (read on the render thread)
     std::deque<FrameData> frames;
     uint64_t frame_counter{0};
     uint64_t paired_same{0}, paired_older{0}, paired_unknown{0}; // frame pairing statistics
     std::shared_ptr<VrmModel> gpu_wanted; // model the render thread should upload
-    uint64_t gpu_wanted_id{0};
-    std::atomic<uint64_t> gpu_ready_id{0};
+    std::shared_ptr<WeaponModel> gpu_wanted_weapon; // with this weapon model (may be null)
+    uint64_t gpu_wanted_id{0};      // avatar id
+    uint64_t gpu_wanted_weapon_id{0};
+    std::atomic<uint64_t> gpu_ready_id{0};        // avatar id on the GPU
+    std::atomic<uint64_t> gpu_ready_weapon_id{0}; // weapon id on the GPU (0: none)
     std::atomic<uint32_t> bb_w{0}, bb_h{0};
     std::string gpu_error;
     std::string renderer_status;
@@ -302,6 +339,7 @@ struct State {
 
     AvatarRenderer renderer; // render thread only
     uint64_t gpu_uploaded_id{0};
+    uint64_t gpu_uploaded_weapon_id{0};
     std::atomic<int> renderer_type{-1};
 };
 
@@ -415,16 +453,33 @@ void write_status() {
     s["settings_rev"] = g->settings_rev;
     // the avatars folder is listed at most every few seconds (disk access)
     {
-        static std::vector<std::string> avatars;
+        static std::vector<std::string> avatars, weapons;
         static ULONGLONG listed_at = 0;
         const ULONGLONG now = GetTickCount64();
         if (listed_at == 0 || now - listed_at > 4000) {
             avatars = list_avatars();
+            weapons = list_weapons();
             listed_at = now;
         }
         s["avatars"] = avatars;
+        s["weapons"] = weapons;
     }
     s["avatar_file"] = g->avatar.file;
+    s["weapon_file"] = g->weapon.file;
+    s["weapon_loading"] = g->weapon_is_loading;
+    s["weapon_error"] = g->weapon_error;
+    s["weapon_parts"] = g->weapon_parts;
+    if (g->weapon.model) {
+        const auto& wm = *g->weapon.model;
+        char b[160];
+        std::snprintf(b, sizeof b, "%zu triangles, %.0f x %.0f x %.0f cm around the handle", wm.triangles, (wm.bounds_max.x - wm.bounds_min.x) * 100.0f,
+                      (wm.bounds_max.y - wm.bounds_min.y) * 100.0f, (wm.bounds_max.z - wm.bounds_min.z) * 100.0f);
+        s["weapon_size"] = b;
+        s["weapon_notes"] = wm.notes;
+    } else {
+        s["weapon_size"] = "";
+        s["weapon_notes"] = json::array();
+    }
     s["avatar_title"] = g->avatar.model ? g->avatar.model->title : "";
     s["avatar_author"] = g->avatar.model ? g->avatar.model->author : "";
     s["loading"] = g->is_loading;
@@ -474,6 +529,13 @@ void write_status() {
                     mats.push_back(json{{"name", ms[i].name}, {"preset", g->surface_names[i]}, {"auto", g->surface_auto[i]}});
             }
             s["materials"] = mats;
+            json wmats = json::array();
+            if (g->weapon.model) {
+                const auto& ms = g->weapon.model->materials;
+                for (size_t i = 0; i < ms.size() && i < g->weapon_surface_names.size(); ++i)
+                    wmats.push_back(json{{"name", ms[i].name}, {"preset", g->weapon_surface_names[i]}, {"auto", g->weapon_surface_auto[i]}});
+            }
+            s["weapon_materials"] = wmats;
             json presets = json::array();
             for (const auto& p : surface_presets()) presets.push_back(json{{"name", p.name}, {"description", p.description}});
             s["surface_presets"] = presets;
@@ -506,6 +568,16 @@ void write_status() {
 // ----------------------------------------------------------------------------------------------
 // Game thread
 // ----------------------------------------------------------------------------------------------
+// hands the avatar and the weapon model to the render thread for the GPU
+void request_gpu() {
+    auto& st = *g;
+    std::lock_guard lk{st.mtx};
+    st.gpu_wanted = st.avatar.model;
+    st.gpu_wanted_id = st.avatar.id;
+    st.gpu_wanted_weapon = st.weapon.model;
+    st.gpu_wanted_weapon_id = st.weapon.model ? st.weapon.id : 0;
+}
+
 void start_loading(const std::string& file) {
     g->is_loading = true;
     g->load_error.clear();
@@ -536,9 +608,7 @@ void update_avatar_loading() {
             st.avatar = st.loading.get();
             st.load_error.clear();
             re::log_info("Loaded avatar %s (%s)", st.avatar.file.c_str(), st.avatar.model->title.c_str());
-            std::lock_guard lk{st.mtx};
-            st.gpu_wanted = st.avatar.model;
-            st.gpu_wanted_id = st.avatar.id;
+            request_gpu();
         } catch (const std::exception& e) {
             st.load_error = e.what();
             st.avatar = {};
@@ -562,6 +632,61 @@ void update_avatar_loading() {
     }
 }
 
+// The weapon model the player picked (reframework/data/VRoidAvatar/weapons), loaded in the background.
+void update_weapon_loading() {
+    auto& st = *g;
+    std::string want = st.settings.weapon_model;
+    if (st.weapon_is_loading) {
+        if (st.weapon_loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        st.weapon_is_loading = false;
+        try {
+            st.weapon = st.weapon_loading.get();
+            st.weapon_error.clear();
+            re::log_info("Loaded weapon model %s (%zu triangles)", st.weapon.file.c_str(), st.weapon.model->triangles);
+        } catch (const std::exception& e) {
+            st.weapon = {};
+            st.weapon_error = e.what();
+            re::log_error("Failed to load weapon model: %s", e.what());
+        }
+        st.weapon_surfaces.clear(); // rebuilt for the new model
+        request_gpu();
+        return;
+    }
+    if (want == st.requested_weapon && st.settings.reload == st.requested_weapon_reload) return;
+    st.requested_weapon = want;
+    st.requested_weapon_reload = st.settings.reload;
+    if (want.empty()) {
+        st.weapon_error.clear();
+        if (st.weapon.model) {
+            st.weapon = {};
+            st.weapon_surfaces.clear();
+            request_gpu();
+        }
+        return;
+    }
+    const fs::path path = g_weapon_dir / from_utf8(want);
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        st.weapon_error = "The file " + want + " is not in reframework\\data\\VRoidAvatar\\weapons";
+        if (st.weapon.model) {
+            st.weapon = {};
+            request_gpu();
+        }
+        return;
+    }
+    st.weapon_is_loading = true;
+    st.weapon_error.clear();
+    const uint64_t id = st.next_avatar_id++;
+    st.weapon_loading = std::async(std::launch::async, [want, path, id]() {
+        LoadedWeapon out;
+        out.file = want;
+        out.id = id;
+        out.model = std::make_shared<WeaponModel>(load_fbx_file(utf8(path)));
+        out.model->file = want;
+        return out;
+    });
+}
+
 bool is_reverse_z(const Mat4& proj) {
     float a[4], b[4];
     proj.transform4({0, 0, -1}, a);
@@ -575,6 +700,113 @@ bool is_reverse_z(const Mat4& proj) {
 }
 
 using H = HumanBone;
+
+// ---- weapon models ----
+// Two entries after the avatar's: the weapon in the main hand and its copy for the offhand. The game's weapon
+// objects give the rotation; the position is moved from the hunter's body to the avatar's: the weapon keeps its
+// offset from the nearest hunter joint, measured from the matching avatar bone (so it stays in the avatar's hands
+// and on its back). Zero matrices (nothing drawn) when there is no weapon model or no game weapon.
+void place_weapons(const SourcePose& pose, std::vector<Mat4>& palette) {
+    auto& st = *g;
+    Mat4 zero{};
+    std::memset(zero.m, 0, sizeof(zero.m));
+    Mat4 w[2]{zero, zero};
+    WeaponPose wp[2];
+    const bool wanted = st.weapon.model && st.gpu_ready_weapon_id.load() == st.weapon.id && !st.settings.show_weapons &&
+                        st.settings.hide_hunter && st.hidden_applied;
+    const int found = wanted ? st.hider.read_weapons(wp) : 0;
+    if (!st.weapon.model) {
+        st.weapon_parts = "no weapon model chosen";
+    } else if (st.settings.show_weapons || !st.settings.hide_hunter) {
+        st.weapon_parts = "not used: the hunter's own weapon is shown (untick \"Show the hunter's weapon\")";
+    } else if (st.gpu_ready_weapon_id.load() != st.weapon.id) {
+        st.weapon_parts = "preparing the weapon model on the GPU";
+    } else if (!st.hidden_applied) {
+        st.weapon_parts = "waiting for the hunter to be hidden";
+    } else {
+        st.weapon_parts = st.hider.weapon_names().empty() ? std::string{"no weapon object of the hunter found yet"} : std::string{};
+        for (const auto& n : st.hider.weapon_names()) st.weapon_parts += (st.weapon_parts.empty() ? "" : ", ") + n;
+    }
+    if (found > 0) {
+        // the player's adjustment for this weapon model
+        Vec3 adj_pos{0, 0, 0}, adj_rot{0, 0, 0};
+        float adj_scale = 1.0f;
+        if (st.settings.weapon_adjust.contains(st.weapon.file) && st.settings.weapon_adjust[st.weapon.file].is_object()) {
+            const json& a = st.settings.weapon_adjust[st.weapon.file];
+            auto num = [&](const char* k, float d) { return a.contains(k) && a[k].is_number() ? a[k].get<float>() : d; };
+            adj_pos = Vec3{num("x", 0), num("y", 0), num("z", 0)} * 0.01f; // cm
+            adj_rot = Vec3{num("rx", 0), num("ry", 0), num("rz", 0)} * (3.14159265f / 180.0f);
+            adj_scale = std::clamp(num("scale", 1.0f), 0.01f, 100.0f);
+        }
+        const Quat adj_q = Quat::axis_angle({0, 0, 1}, adj_rot.z) * Quat::axis_angle({0, 1, 0}, adj_rot.y) * Quat::axis_angle({1, 0, 0}, adj_rot.x);
+        const Mat4 adjust = Mat4::translation(adj_pos) * Mat4::rotation(adj_q) * Mat4::scale(adj_scale);
+        const auto& map = st.retargeter.map();
+        const auto& nodes = st.retargeter.node_world();
+        for (int i = 0; i < 2; ++i) {
+            if (!wp[i].valid) continue;
+            // nearest hunter joint that has an avatar bone (switches only when another is clearly closer)
+            int best = -1;
+            float best_d = 1e30f, cur_d = 1e30f;
+            for (size_t b = 0; b < kHumanBoneCount; ++b) {
+                const int j = map[b];
+                const int node = st.avatar.model->bone((HumanBone)b);
+                if (j < 0 || (size_t)j >= pose.pos.size() || node < 0 || (size_t)node >= nodes.size()) continue;
+                const float d = length(pose.pos[j] - wp[i].pos);
+                if (d < best_d) {
+                    best_d = d;
+                    best = (int)b;
+                }
+                if ((int)b == st.weapon_bone[i]) cur_d = d;
+            }
+            if (best < 0) continue;
+            if (st.weapon_bone[i] < 0 || cur_d > best_d * 1.25f + 0.02f) st.weapon_bone[i] = best;
+            const int b = st.weapon_bone[i];
+            const Vec3 hunter_joint = pose.pos[map[b]];
+            const Vec3 avatar_bone = nodes[st.avatar.model->bone((HumanBone)b)].get_translation();
+            const Vec3 pos = avatar_bone + (wp[i].pos - hunter_joint);
+            w[i] = Mat4::translation(pos) * Mat4::rotation(wp[i].rot) * adjust;
+        }
+        // one game weapon object (e.g. a great sword): only the main hand; two (dual blades): both
+    }
+    palette.push_back(w[0]);
+    palette.push_back(w[1]);
+}
+
+// surface presets of the weapon model's materials: the player's choice, else a guess (metal by default)
+void update_weapon_surfaces() {
+    auto& st = *g;
+    if (!st.weapon.model) {
+        if (!st.weapon_surfaces.empty()) {
+            std::lock_guard lk{st.mtx};
+            st.weapon_surfaces.clear();
+            st.weapon_surface_names.clear();
+            st.weapon_surface_auto.clear();
+        }
+        return;
+    }
+    if (st.surfaces_age != 0 && st.weapon_surfaces.size() == st.weapon.model->materials.size()) return; // with the avatar's, every 30 frames
+    const json* chosen = nullptr;
+    if (st.settings.materials.contains(st.weapon.file) && st.settings.materials[st.weapon.file].is_object())
+        chosen = &st.settings.materials[st.weapon.file];
+    std::vector<SurfacePreset> sv;
+    std::vector<std::string> names, autos;
+    for (const auto& m : st.weapon.model->materials) {
+        int guess = guess_surface_preset(m.name, m.unlit);
+        if (surface_presets()[guess].name == std::string{"VRoid toon"}) guess = std::max(0, surface_preset_index("Metal"));
+        int idx = guess;
+        if (chosen && chosen->contains(m.name) && (*chosen)[m.name].is_string()) {
+            const int c = surface_preset_index((*chosen)[m.name].get<std::string>());
+            if (c >= 0) idx = c;
+        }
+        sv.push_back(surface_presets()[idx]);
+        names.push_back(surface_presets()[idx].name);
+        autos.push_back(surface_presets()[guess].name);
+    }
+    std::lock_guard lk{st.mtx};
+    st.weapon_surfaces = std::move(sv);
+    st.weapon_surface_names = std::move(names);
+    st.weapon_surface_auto = std::move(autos);
+}
 
 // ---- camera calibration ----
 // The game's view / projection matrices are read raw; their memory layout (row or column order, view or camera
@@ -692,6 +924,7 @@ void on_begin_rendering() {
         {
             Timed t{"avatar file"};
             update_avatar_loading();
+            update_weapon_loading();
         }
 
         if (++st.status_poll >= 30) {
@@ -990,6 +1223,10 @@ void on_begin_rendering() {
         fd.camera_pos = {0, 0, 0};
         fd.reverse_z = is_reverse_z(cam_proj);
         fd.palette = st.palette;
+        {
+            Timed t{"weapon models"};
+            place_weapons(pose, fd.palette);
+        }
         for (auto& m : fd.palette) {
             m.m[12] -= cam_pos.x * m.m[15];
             m.m[13] -= cam_pos.y * m.m[15];
@@ -1005,6 +1242,7 @@ void on_begin_rendering() {
         }
         fd.scene_depth = st.settings.occlusion ? st.depth.resource() : nullptr;
         fd.ui_mask = st.settings.ui_over_avatar;
+        st.ui_on = st.settings.ui_over_avatar;
         fd.scene_output = nullptr;
         fd.occlusion = st.settings.occlusion;
         fd.brightness = st.settings.brightness;
@@ -1037,6 +1275,8 @@ void on_begin_rendering() {
             st.surface_auto = std::move(autos);
         }
         fd.surfaces = st.surfaces;
+        update_weapon_surfaces();
+        fd.surfaces.insert(fd.surfaces.end(), st.weapon_surfaces.begin(), st.weapon_surfaces.end());
         {
             // default: light from above, slightly behind and to the left of the camera
             const Mat4 inv_view = cam_view.inverse();
@@ -1078,9 +1318,55 @@ void on_begin_rendering() {
 // ----------------------------------------------------------------------------------------------
 // Render thread
 // ----------------------------------------------------------------------------------------------
+// The frame data the frame being drawn was made from (found through the command list hooks), or else the newest;
+// "Frame delay" goes further back. Holds st.mtx. The resources get a reference.
+bool pick_frame(FrameData& frame, bool count) {
+    auto& st = *g;
+    if (st.frames.empty()) return false;
+    // The game can already have handed over the next frame's data while the current one is being presented.
+    const uint64_t tag = uicap::frame_tag();
+    const int lat = st.settings.latency_frames;
+    int pick = (int)st.frames.size() - 1;
+    int found = -1;
+    for (int i = 0; i < (int)st.frames.size(); ++i)
+        if (tag != 0 && st.frames[i].id == tag) found = i;
+    if (found >= 0) {
+        pick = found;
+        if (count) (found == (int)st.frames.size() - 1 ? st.paired_same : st.paired_older)++;
+    } else if (count) {
+        st.paired_unknown++;
+    }
+    pick = std::max(0, pick - lat);
+    frame = st.frames[pick];
+    if (frame.scene_depth) frame.scene_depth->AddRef();
+    if (frame.scene_output) frame.scene_output->AddRef();
+    return true;
+}
+
+// Called between the game's command lists, just before its HUD (ui_capture.hpp), on the thread that submits them.
+bool draw_at_cut(ID3D12Resource* bb, int state, void*) {
+    if (g == nullptr) return false;
+    auto& st = *g;
+    std::lock_guard rl{st.render_mtx};
+    FrameData frame;
+    {
+        std::lock_guard lk{st.mtx};
+        if (!pick_frame(frame, false)) return false;
+    }
+    bool drew = false;
+    if (st.gpu_ready_id.load() != 0) {
+        Timed t{"drawing before the HUD"};
+        drew = st.renderer.render_at_cut(frame, bb, state);
+    }
+    if (frame.scene_depth) frame.scene_depth->Release();
+    if (frame.scene_output) frame.scene_output->Release();
+    return drew;
+}
+
 void on_present() {
     if (g == nullptr) return;
     auto& st = *g;
+    std::lock_guard rl{st.render_mtx}; // the drawing before the HUD runs on another thread
     const auto* rd = re::param()->renderer_data;
     if (rd == nullptr) return;
     st.renderer_type = rd->renderer_type;
@@ -1097,7 +1383,8 @@ void on_present() {
     sc->Release(); // the swap chain outlives us; the renderer keeps a non-owning pointer
 
     std::shared_ptr<VrmModel> upload;
-    uint64_t upload_id = 0;
+    std::shared_ptr<WeaponModel> upload_weapon;
+    uint64_t upload_id = 0, upload_weapon_id = 0;
     FrameData frame;
     bool have_frame = false;
     {
@@ -1109,32 +1396,13 @@ void on_present() {
         st.ui_rejected = st.renderer.ui_rejected();
         st.frame_luma = st.renderer.frame_brightness();
         st.frame_peak = st.renderer.frame_peak();
-        if (st.gpu_wanted && st.gpu_wanted_id != st.gpu_uploaded_id) {
+        if (st.gpu_wanted && (st.gpu_wanted_id != st.gpu_uploaded_id || st.gpu_wanted_weapon_id != st.gpu_uploaded_weapon_id)) {
             upload = st.gpu_wanted;
             upload_id = st.gpu_wanted_id;
+            upload_weapon = st.gpu_wanted_weapon;
+            upload_weapon_id = st.gpu_wanted_weapon_id;
         }
-        if (!st.frames.empty()) {
-            // The game can already have handed over the next frame's data while the current one is being presented.
-            // Draw the frame data the presented picture was made from (found through the command list hooks), or
-            // else the newest; "Frame delay" goes further back.
-            const uint64_t tag = uicap::frame_tag();
-            const int lat = st.settings.latency_frames;
-            int pick = (int)st.frames.size() - 1;
-            int found = -1;
-            for (int i = 0; i < (int)st.frames.size(); ++i)
-                if (tag != 0 && st.frames[i].id == tag) found = i;
-            if (found >= 0) {
-                pick = found;
-                (found == (int)st.frames.size() - 1 ? st.paired_same : st.paired_older)++;
-            } else {
-                st.paired_unknown++;
-            }
-            pick = std::max(0, pick - lat);
-            frame = st.frames[pick];
-            if (frame.scene_depth) frame.scene_depth->AddRef();
-            if (frame.scene_output) frame.scene_output->AddRef();
-            have_frame = true;
-        }
+        have_frame = pick_frame(frame, true);
     }
     if (!ok) {
         if (frame.scene_depth) frame.scene_depth->Release();
@@ -1144,16 +1412,32 @@ void on_present() {
 
     if (upload) {
         std::string err;
-        if (st.renderer.set_model(*upload, err)) {
+        const uint64_t attempted_weapon_id = upload_weapon_id;
+        bool ok_up = st.renderer.set_model(*upload, err, upload_weapon.get(), 2);
+        if (!ok_up && upload_weapon) {
+            // never lose the avatar because of the weapon model
+            std::string err2;
+            ok_up = st.renderer.set_model(*upload, err2);
+            if (ok_up) err = "weapon model not used: " + err;
+            upload_weapon.reset();
+        }
+        if (ok_up) {
             st.gpu_ready_id = upload_id;
+            st.gpu_ready_weapon_id = upload_weapon ? upload_weapon_id : 0;
         } else {
+            st.gpu_ready_id = 0;
+            st.gpu_ready_weapon_id = 0;
+        }
+        {
             std::lock_guard lk{st.mtx};
             st.gpu_error = err;
         }
         st.gpu_uploaded_id = upload_id;
+        st.gpu_uploaded_weapon_id = attempted_weapon_id;
     }
 
-    st.renderer.begin_present(frame.ui_mask); // picks up this frame's copy of the screen from before the HUD
+    st.renderer.set_cut_drawer(draw_at_cut, nullptr);
+    st.renderer.begin_present(st.ui_on.load()); // finds / keeps the moment before the HUD (nothing when off)
     {
         Timed t{"brightness check (render thread)"};
         st.renderer.measure_frame(); // before the avatar is drawn into the frame
@@ -1169,7 +1453,9 @@ void on_present() {
 }
 
 void on_device_reset() {
-    if (g) g->renderer.on_device_reset();
+    if (!g) return;
+    std::lock_guard rl{g->render_mtx};
+    g->renderer.on_device_reset();
 }
 
 fs::path game_dir() {
@@ -1192,8 +1478,10 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
 
     g_data_dir = game_dir() / "reframework" / "data" / "VRoidAvatar";
     g_avatar_dir = g_data_dir / "avatars";
+    g_weapon_dir = g_data_dir / "weapons";
     std::error_code ec;
     fs::create_directories(g_avatar_dir, ec);
+    fs::create_directories(g_weapon_dir, ec);
 
     g = new State();
     poll_settings(true);

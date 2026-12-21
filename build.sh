@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 
 CXX=${CXX:-x86_64-w64-mingw32-g++-posix}
 FLAGS="-std=c++20 -O2 -static -static-libgcc -static-libstdc++ -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -Wall -Wno-unused-function -Wno-missing-field-initializers"
-CORE="src/core/vrm.cpp src/core/skeleton_map.cpp src/core/retarget.cpp src/core/materials.cpp"
+CORE="src/core/vrm.cpp src/core/skeleton_map.cpp src/core/retarget.cpp src/core/materials.cpp src/core/fbx.cpp"
 PLUGIN="src/plugin/plugin.cpp src/plugin/game.cpp src/plugin/renderer.cpp src/plugin/re_api.cpp src/plugin/ui_capture.cpp"
 LIBS="-ld3d12 -ldxgi -luuid -lole32"
 

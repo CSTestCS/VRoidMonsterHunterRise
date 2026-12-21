@@ -42,15 +42,20 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   cloth, thin cloth, leather, metal, hair, glossy, fur, glass, unlit), guessed from its name and changeable
   per avatar in the menu. The presets add highlights, sheen and light wrap blended with the VRoid toon look;
   glass is drawn see-through with Fresnel reflections.
-* **UI**: MH Rise draws its HUD straight onto the swap chain buffer and keeps no picture without it.
-  `src/plugin/ui_capture.cpp` hooks `ID3D12GraphicsCommandList::ResourceBarrier` and `OMSetRenderTargets`.
-  When the game moves a swap chain buffer into the render target state, every later pass in that command
-  list is a pass boundary, and the buffer is copied there (inside the game's own command list). The renderer
-  measures each copy against the finished frame and keeps the earliest one that differs only a little (the
-  HUD); the avatar is then masked where the finished frame differs from that copy. Drawing onto the buffer
-  after the mod's own drawing (REFramework's menu) is ignored. The boundaries are tried one per frame; from the
-  one just before the HUD on, the share of the screen that differs from the finished frame can only shrink, so
-  the earliest boundary from which it never grows again is kept.
+* **UI**: MH Rise keeps no picture without its HUD. `src/plugin/ui_capture.cpp` hooks
+  `ID3D12CommandQueue::ExecuteCommandLists` (plus `ResourceBarrier` and `Reset` of the command lists, to know
+  which lists touch a swap chain buffer). The gaps between the game's command lists are numbered back from the end
+  of the frame, because recording order says nothing about the order the GPU runs them in. The mod can split the
+  game's `ExecuteCommandLists` call at a gap and run its own work there: either draw the avatar just before the
+  HUD's list (way 1), or copy the game's separate UI layer and blend the avatar under it at present (way 2, keeps
+  see-through panels). A search (one copy per frame) measures each gap against the finished frame and picks the
+  way and gap; regular checks re-search if it stops matching. With the option off the hooks pass straight
+  through and nothing is copied or measured.
+* **Weapon models**: `.fbx` files in `reframework/data/VRoidAvatar/weapons` (binary or ASCII FBX 7.x,
+  `src/core/fbx.cpp`) are loaded with their materials and textures and uploaded with the avatar as two copies on
+  two extra skinning matrices. Each frame the game's weapon objects (`DB_R085`, `DB_L085`, ...) give the rotation;
+  the position keeps the weapon's offset from the nearest hunter joint, measured from the matching avatar bone. They
+  are only shown while "Show the hunter's weapon" is off.
 * **Frame pairing**: the game thread can hand over the next frame's data while the current picture is presented.
   The same hooks note which frame data was newest when the game started recording each frame, and the renderer
   draws that one, so the avatar stays locked to the weapon and the world while the camera turns.

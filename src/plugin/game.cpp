@@ -297,12 +297,44 @@ std::vector<SkeletonJoint> Hunter::live_skeleton() {
 // MeshHider
 // ------------------------------------------------------------------------------------------------
 
+// MH Rise names its weapon objects after the weapon type, e.g. DB_R085 / DB_L085 for dual blades.
+static bool is_weapon_name(const std::string& lname) {
+    static const char* weapon_prefixes[] = {"gs_", "ls_", "ss_", "db_", "hm_", "hh_", "la_", "gl_", "sa_", "cb_",
+                                            "ig_", "lbg_", "hbg_", "lg_", "hg_", "bw_", "bow_", "wp_"};
+    for (auto p : weapon_prefixes)
+        if (lname.rfind(p, 0) == 0) return true;
+    return false;
+}
+
+int MeshHider::read_weapons(WeaponPose out[2]) {
+    const auto& jm = JointMethods::get();
+    int n = 0;
+    for (size_t i = 0; i < m_weapon_gos.size() && i < 2; ++i) {
+        out[i] = WeaponPose{};
+        out[i].name = m_weapon_names[i];
+        void* go = m_weapon_gos[i];
+        if (!re::is_managed(go)) continue;
+        void* tr = re::call(go, "get_Transform").ptr();
+        if (!re::is_managed(tr)) continue;
+        const auto p = re::invoke(jm.transform_get_position, tr);
+        const auto r = re::invoke(jm.transform_get_rotation, tr);
+        if (!p.ok || !r.ok) continue;
+        out[i].pos = as_vec3(p);
+        out[i].rot = normalize(as_quat(r));
+        out[i].valid = true;
+        ++n;
+    }
+    for (size_t i = m_weapon_gos.size(); i < 2; ++i) out[i] = WeaponPose{};
+    return n;
+}
+
 void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_scene) {
     const auto& jm = JointMethods::get();
     static void* mesh_type = re::system_type("via.render.Mesh");
     if (mesh_type == nullptr) mesh_type = re::system_type("via.render.Mesh");
 
     std::vector<Entry> found;
+    std::vector<std::pair<void*, std::string>> weapons;
     m_scan_names.clear();
     auto add_go = [&](void* go) {
         if (!re::is_managed(go) || mesh_type == nullptr) return;
@@ -330,13 +362,11 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
             }
             if (nj > 0) {
                 keep = !body;
-            } else {
-                static const char* weapon_prefixes[] = {"gs_", "ls_", "ss_", "db_", "hm_", "hh_", "la_", "gl_", "sa_", "cb_",
-                                                        "ig_", "lbg_", "hbg_", "lg_", "hg_", "bw_", "bow_", "wp_"};
-                for (auto p : weapon_prefixes)
-                    if (lname.rfind(p, 0) == 0) keep = true;
+            } else if (is_weapon_name(lname)) {
+                keep = true;
             }
         }
+        if (is_weapon_name(lname)) weapons.push_back({go, lname});
         found.push_back({mesh, !keep});
         m_scan_names.emplace_back(name, !keep);
     };
@@ -365,6 +395,17 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         m_scene_gos = extra;
     }
     for (void* go : m_scene_gos) add_go(go);
+
+    // the weapon objects: main hand (_R) first, then the offhand (_L)
+    auto hand = [](const std::string& n) { return n.find("_r") != std::string::npos ? 0 : n.find("_l") != std::string::npos ? 1 : 2; };
+    std::stable_sort(weapons.begin(), weapons.end(), [&](const auto& a, const auto& b) { return hand(a.second) < hand(b.second); });
+    if (weapons.size() > 2) weapons.resize(2);
+    m_weapon_gos.clear();
+    m_weapon_names.clear();
+    for (const auto& [wgo, wname] : weapons) {
+        m_weapon_gos.push_back(wgo);
+        m_weapon_names.push_back(wname);
+    }
 
     // un-hide meshes that are no longer meant to be hidden
     for (auto& old : m_entries) {
@@ -480,6 +521,8 @@ void MeshHider::restore() {
     }
     m_entries.clear();
     m_scene_gos.clear();
+    m_weapon_gos.clear();
+    m_weapon_names.clear();
     m_scanned_for = nullptr;
 }
 

@@ -68,6 +68,14 @@ private:
     std::vector<int> m_needed;
 };
 
+// Where the game has one of the hunter's weapon objects this frame (world space).
+struct WeaponPose {
+    bool valid{false};
+    Vec3 pos{};
+    Quat rot{};
+    std::string name;
+};
+
 // Hides (and restores) the hunter's own meshes, keeping weapons/kinsects etc. visible.
 class MeshHider {
 public:
@@ -89,6 +97,9 @@ public:
     const std::vector<std::pair<std::string, bool>>& last_scan() const { return m_scan_names; }
     int hidden_count() const;
     const std::string& method() const { return m_method_name; }
+    // The hunter's weapon objects found by the last scan (main hand first, then the offhand; at most 2), read now.
+    int read_weapons(WeaponPose out[2]);
+    const std::vector<std::string>& weapon_names() const { return m_weapon_names; }
 
 private:
     void scan(void* game_object, const Vec3& player_pos, bool include_scene);
@@ -102,6 +113,8 @@ private:
     };
     std::vector<Entry> m_entries;
     std::vector<void*> m_scene_gos;
+    std::vector<void*> m_weapon_gos; // game objects
+    std::vector<std::string> m_weapon_names;
     std::vector<std::pair<std::string, bool>> m_scan_names;
     std::vector<std::string> m_scan_kinds;
     std::vector<std::string> m_keep;

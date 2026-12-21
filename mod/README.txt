@@ -45,6 +45,19 @@ F7           show / hide the avatar (hunter comes back when hidden)
 Insert       opens the REFramework menu -> "Script Generated UI" -> "VRoid Avatar":
              pick between several avatars, change size, lighting, physics, etc.
 
+WEAPON MODELS (menu "Weapon models")
+  Your own weapon model can replace the hunter's weapon:
+  1. Put a .fbx file into  <game folder>\reframework\data\VRoidAvatar\weapons\
+     The model's origin (0, 0, 0) is the handle: that point goes where the game holds the weapon.
+     Binary and text FBX 7.x work (Blender: File > Export > FBX). Textures can be embedded in the
+     file or sit next to it.
+  2. Menu "Weapon models" > pick it ("Reload avatar / re-scan folder" if it is not listed yet).
+  3. Menu "Hunter" > untick "Show the hunter's weapon". The weapon model is only used while the
+     hunter's own weapon is hidden; the two are never shown together.
+  With two weapons (dual blades, sword and shield, charge blade...) the model is shown in both hands.
+  "Position, rotation and size" turns or moves it if it points the wrong way (saved per file).
+  "Weapon materials" gives each part of the weapon a surface type, like the avatar's materials.
+
 MATERIALS (menu "Materials")
   Every part of the avatar gets a surface type, guessed from its material name (VRoid names
   end in _SKIN, _HAIR, _CLOTH ...). Change any of them; the choice is saved for that avatar file.
@@ -83,16 +96,15 @@ Also useful:
 * Avatar not visible, hunter still visible -> check the status for an error; make sure the game is in DX12 mode.
 * Avatar looks inside-out   -> Troubleshooting > "Flip triangle winding".
 * Avatar is hidden by everything / never hidden by walls -> toggle "Hidden behind scenery".
-* HUD / name tags drawn behind the avatar -> "Game UI in front of the avatar" (Display) must be on;
-  the menu line "UI in front" says whether it works. With HDR output it is not available.
-  The game keeps no picture without its HUD, so the mod copies the screen itself while the game
-  draws it, and picks the copy taken just before the HUD (it tries each of the game's drawing
-  passes in turn). The first few seconds after loading it searches ("searching for the picture
-  before the HUD"); it reads "on, screen copy before the HUD" when it works. It needs the HUD
-  on screen to find it, and the avatar is always drawn while it searches. Copies that still hold
-  an earlier frame (they would hide the avatar, or make it blink when the Palico or anything
-  moves near it) are recognised and never used. If it says anything else, please send
-  status.json ("ui_layering" says what the mod saw).
+* HUD / name tags drawn over by the avatar -> Lighting > "Game UI in front of the avatar".
+  With it on, the mod puts the avatar under the game's HUD instead of on top of the finished
+  picture: it watches the order in which the game sends its drawing work to the graphics card and
+  either draws the avatar just before the HUD's part, or (when the game draws its HUD into a
+  separate layer) lays the avatar under that layer, so see-through HUD panels stay see-through.
+  It needs a few seconds with the HUD on screen to find the right moment; the status.json line
+  "ui_layering" says which way it uses ("drawn just before the game's HUD" or "blended under the
+  game's UI layer"), or what it saw if neither works. With the option off nothing of this runs
+  (no copies, no checks), so it costs nothing. With HDR output it is not available.
 * Black screen after loading into a quest -> since v1.3.1 the mod waits until the game's picture
   is back (menu line "Game picture"); the hunter is shown and the avatar not drawn until then.
 * Tight clothes flickering against the skin -> fixed in v1.3.1 (the avatar is drawn relative to

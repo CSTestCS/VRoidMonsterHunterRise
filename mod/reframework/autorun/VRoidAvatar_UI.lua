@@ -13,7 +13,7 @@ local frame = 0
 local defaults = {
     enabled = true, avatar = "", scale = 1.0, height_offset = 0.0, brightness = 1.0, ambient = 0.25,
     shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
-    show_weapons = true, ui_over_avatar = true,
+    show_weapons = true, ui_over_avatar = true, weapon_model = "",
     match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
     toggle_key = "F7",
     game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
@@ -57,6 +57,68 @@ local function slider(label, key, min, max, tooltip)
     local changed, v = imgui.slider_float(label, settings[key], min, max)
     if changed then settings[key] = v; save() end
     if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
+end
+
+-- one surface preset per material of a model, saved for that model's file (avatar .vrm or weapon .fbx)
+local function material_editor(file, mats, what, id)
+    local presets = status.surface_presets or {}
+    local names = {}
+    for i, p in ipairs(presets) do names[i] = p.name end
+    if type(settings.materials) ~= "table" then settings.materials = {} end
+    local mine = settings.materials[file]
+    if type(mine) ~= "table" then mine = {} end
+    if #mats == 0 or #names == 0 then
+        imgui.text("(load " .. (what == "avatar" and "an avatar" or "a weapon model") .. " to edit its materials)")
+        return
+    end
+    imgui.text("Surface of each part (saved for " .. file .. "):")
+    for i, m in ipairs(mats) do
+        local label = tostring(m.name):gsub(" %(Instance%)", ""):gsub("^N%d+_%d+_%d*_?", "")
+        local chosen = mine[m.name] or m.auto
+        local idx = 1
+        for j, n in ipairs(names) do if n == chosen then idx = j end end
+        local changed, v = imgui.combo(label .. "##" .. id .. i, idx, names)
+        if changed then
+            mine[m.name] = names[v]
+            settings.materials[file] = mine
+            save()
+        end
+        if imgui.is_item_hovered() then
+            local d = presets[idx] and presets[idx].description or ""
+            imgui.set_tooltip(tostring(m.name) .. "\n" .. d .. "\n(automatic choice: " .. tostring(m.auto) .. ")")
+        end
+    end
+    if imgui.button("Reset this " .. what .. "'s materials to automatic##" .. id) then
+        settings.materials[file] = nil
+        save()
+    end
+end
+
+-- position / rotation / size of the chosen weapon model, saved per weapon file
+local function weapon_adjust_editor(file)
+    if type(settings.weapon_adjust) ~= "table" then settings.weapon_adjust = {} end
+    local a = settings.weapon_adjust[file]
+    if type(a) ~= "table" then a = {} end
+    local function num(label, key, min, max, default, tooltip)
+        local changed, v = imgui.slider_float(label .. "##wadj", a[key] or default, min, max)
+        if changed then
+            a[key] = v
+            settings.weapon_adjust[file] = a
+            save()
+        end
+        if tooltip and imgui.is_item_hovered() then imgui.set_tooltip(tooltip) end
+    end
+    num("Move X (cm)", "x", -50.0, 50.0, 0.0, "Along the weapon's own axes, from the handle")
+    num("Move Y (cm)", "y", -50.0, 50.0, 0.0)
+    num("Move Z (cm)", "z", -50.0, 50.0, 0.0)
+    num("Turn X (degrees)", "rx", -180.0, 180.0, 0.0, "If the blade points the wrong way, try 90 / -90 / 180 on one axis")
+    num("Turn Y (degrees)", "ry", -180.0, 180.0, 0.0)
+    num("Turn Z (degrees)", "rz", -180.0, 180.0, 0.0)
+    num("Size", "scale", 0.1, 5.0, 1.0, "1.0 = the size in the .fbx file")
+    if imgui.button("Reset position, rotation and size##wadj") then
+        settings.weapon_adjust[file] = nil
+        save()
+    end
 end
 
 re.on_draw_ui(function()
@@ -114,41 +176,7 @@ re.on_draw_ui(function()
     end
 
     if imgui.tree_node("Materials") then
-        local presets = status.surface_presets or {}
-        local names = {}
-        for i, p in ipairs(presets) do names[i] = p.name end
-        local file = status.avatar_file or ""
-        if type(settings.materials) ~= "table" then settings.materials = {} end
-        local mine = settings.materials[file]
-        if type(mine) ~= "table" then mine = {} end
-
-        -- one preset per material of this avatar, saved for this avatar file
-        local mats = status.materials or {}
-        if #mats == 0 or #names == 0 then
-            imgui.text("(load an avatar to edit its materials)")
-        else
-            imgui.text("Surface of each part (saved for " .. file .. "):")
-            for i, m in ipairs(mats) do
-                local label = tostring(m.name):gsub(" %(Instance%)", ""):gsub("^N%d+_%d+_%d*_?", "")
-                local chosen = mine[m.name] or m.auto
-                local idx = 1
-                for j, n in ipairs(names) do if n == chosen then idx = j end end
-                local changed, v = imgui.combo(label .. "##mat" .. i, idx, names)
-                if changed then
-                    mine[m.name] = names[v]
-                    settings.materials[file] = mine
-                    save()
-                end
-                if imgui.is_item_hovered() then
-                    local d = presets[idx] and presets[idx].description or ""
-                    imgui.set_tooltip(tostring(m.name) .. "\n" .. d .. "\n(automatic choice: " .. tostring(m.auto) .. ")")
-                end
-            end
-            if imgui.button("Reset this avatar's materials to automatic") then
-                settings.materials[file] = nil
-                save()
-            end
-        end
+        material_editor(status.avatar_file or "", status.materials or {}, "avatar", "mat")
         imgui.tree_pop()
     end
 
@@ -172,6 +200,51 @@ re.on_draw_ui(function()
                 imgui.text((m.hidden and "[hidden]  " or "[visible] ") .. tostring(m.name))
             end
             imgui.tree_pop()
+        end
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Weapon models") then
+        local wlist = status.weapons or {}
+        local items = { "(none: no weapon model)" }
+        for i, name in ipairs(wlist) do items[i + 1] = name end
+        local current = 1
+        for i, name in ipairs(wlist) do
+            if name == settings.weapon_model then current = i + 1 end
+        end
+        local changed, idx = imgui.combo("Weapon model", current, items)
+        if changed then
+            settings.weapon_model = idx == 1 and "" or items[idx]
+            save()
+        end
+        if imgui.is_item_hovered() then
+            imgui.set_tooltip("Shown instead of the hunter's weapon when \"Show the hunter's weapon\" (Hunter section) is off.\nWith two weapons (dual blades, shield...) it is shown in both hands.")
+        end
+        if #wlist == 0 then
+            imgui.text("Put .fbx files (origin = handle) into:")
+            imgui.text("  <game folder>\\reframework\\data\\VRoidAvatar\\weapons")
+            imgui.text("then press \"Reload avatar / re-scan folder\".")
+        end
+        if settings.show_weapons and (settings.weapon_model or "") ~= "" then
+            imgui.text_colored("Untick \"Show the hunter's weapon\" (Hunter section) to use the weapon model.", 0xFF40C0FF)
+        end
+        if status.weapon_loading then imgui.text("Loading the weapon model...") end
+        if status.weapon_error and status.weapon_error ~= "" then
+            imgui.text_colored("Weapon model problem: " .. status.weapon_error, 0xFF4040FF)
+        end
+        local wfile = status.weapon_file or ""
+        if wfile ~= "" then
+            if status.weapon_size and status.weapon_size ~= "" then imgui.text(wfile .. ": " .. status.weapon_size) end
+            for _, n in ipairs(status.weapon_notes or {}) do imgui.text("  " .. tostring(n)) end
+            if status.weapon_parts and status.weapon_parts ~= "" then imgui.text("Game weapon: " .. status.weapon_parts) end
+            if imgui.tree_node("Position, rotation and size") then
+                weapon_adjust_editor(wfile)
+                imgui.tree_pop()
+            end
+            if imgui.tree_node("Weapon materials") then
+                material_editor(wfile, status.weapon_materials or {}, "weapon", "wmat")
+                imgui.tree_pop()
+            end
         end
         imgui.tree_pop()
     end

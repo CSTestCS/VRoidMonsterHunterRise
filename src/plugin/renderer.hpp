@@ -9,6 +9,7 @@
 #include "../core/math.hpp"
 #include "../core/vrm.hpp"
 #include "../core/materials.hpp"
+#include "../core/fbx.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -60,23 +61,34 @@ public:
     // Must be called from the present callback with the game's device objects.
     bool ensure_device(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain3* swapchain);
 
-    // Uploads a model (call from the present thread). Replaces the previous one.
-    bool set_model(const VrmModel& model, std::string& error);
+    // Uploads a model (call from the present thread). Replaces the previous one. With a weapon model, it is uploaded
+    // too, `weapon_copies` times: copy k is placed by palette entry model.palette.size() + k (after the avatar's).
+    bool set_model(const VrmModel& model, std::string& error, const WeaponModel* weapon = nullptr, int weapon_copies = 2);
     void clear_model();
     bool has_model() const;
 
-    // Call on every present, before measure_frame() and render(): picks up this frame's copy of the screen from
-    // before the HUD (ui_capture.hpp), installing that hook on first use.
+    // Call on every present, before measure_frame() and render(): finds and keeps the moment before the game's HUD
+    // (ui_capture.hpp), installing those hooks on first use. With ui_capture off, nothing of that runs.
     void begin_present(bool ui_capture);
 
+    // Draws the avatar at the end of the frame (unless it was already drawn before the HUD in this frame).
     void render(const FrameData& frame);
+    // Drawing before the HUD: `fn` is called between the game's command lists (on the thread that submits them) and
+    // should call render_at_cut() with the frame data for the frame being drawn. Calls into the renderer from
+    // there and from the present callback must not overlap (the caller locks).
+    using CutDrawFn = bool (*)(ID3D12Resource* bb, int state, void* ctx);
+    void set_cut_drawer(CutDrawFn fn, void* ctx);
+    bool render_at_cut(const FrameData& frame, ID3D12Resource* bb, int state);
     // Call on every present, before render(): samples the brightness of the middle of the game's frame.
     void measure_frame();
     // Mean and brightest value (0..1, max of r,g,b) of the last sample; -1 when unknown (unsupported format).
     float frame_brightness() const;
     float frame_peak() const;
     // Renders into any RGBA render target that is in `target_state` (a D3D12_RESOURCE_STATES value) before and after.
-    void render_to(const FrameData& frame, ID3D12Resource* target, int target_state);
+    // kPassAtCut: drawn before the game's HUD (no UI handling); kPassMeasure: nothing drawn, the check of the moment
+    // before the HUD is measured. Returns true if it recorded and submitted its work.
+    static constexpr int kPassNormal = 0, kPassAtCut = 1, kPassMeasure = 2;
+    bool render_to(const FrameData& frame, ID3D12Resource* target, int target_state, int pass = kPassNormal);
 
     // Release everything that references swapchain buffers (device reset / resize).
     void on_device_reset();

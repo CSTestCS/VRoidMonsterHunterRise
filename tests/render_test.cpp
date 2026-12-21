@@ -17,6 +17,7 @@
 #include "../src/core/retarget.hpp"
 #include "../src/core/vrm.hpp"
 #include "../src/plugin/renderer.hpp"
+#include "../src/core/fbx.hpp"
 #include "../src/plugin/ui_capture.hpp"
 #include "../src/core/materials.hpp"
 #include "fake_skeleton.hpp"
@@ -657,7 +658,6 @@ int main(int argc, char** argv) {
             g.submit();
             return res;
         };
-        ID3D12Resource* preui = make_preui(bg);
         const D3D12_RECT box{(LONG)(W * 0.30f), (LONG)(H * 0.30f), (LONG)(W * 0.70f), (LONG)(H * 0.42f)};
         auto game_frame = [&]() {
             clear_backbuffer(g, rtv_heap, bg);
@@ -688,136 +688,112 @@ int main(int argc, char** argv) {
         r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
         g.wait();
         const long covered_before = non_white_in_box();
-        // with UI layering the box stays white
-        f.ui_mask = true;
-        f.scene_output = preui;
-        long covered_after = 0;
-        for (int i = 0; i < 40; ++i) {
-            game_frame();
-            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-            g.wait();
-        }
-        covered_after = non_white_in_box();
-        const double l = mean_changed_luma(g, bg);
-        if (!save_backbuffer(g, out + "_ui.png")) ++fails;
-        std::printf("UI layering: avatar pixels over the UI box %ld before, %ld after (%s); avatar still drawn (luma %.1f)\n", covered_before,
-                    covered_after, r.ui_status().c_str(), l);
-        if (covered_before < 200 || covered_after > covered_before / 50 || r.ui_status().rfind("on", 0) != 0) {
-            std::printf("FAIL: UI not kept in front of the avatar\n");
+        std::printf("avatar pixels over the HUD box with nothing done about the HUD: %ld\n", covered_before);
+        if (covered_before < 200) {
+            std::printf("FAIL: the test's HUD box does not overlap the avatar\n");
             ++fails;
         }
-        // a "pre-UI image" that does not match the screen must be rejected, and the avatar drawn normally
-        const float black[4] = {0, 0, 0, 1};
-        ID3D12Resource* wrong = make_preui(black);
-        f.scene_output = wrong;
-        for (int i = 0; i < 15 * 8; ++i) {
-            game_frame();
-            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-        }
-        g.wait();
-        game_frame();
-        r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-        g.wait();
-        const long covered_wrong = non_white_in_box();
-        std::printf("mismatched pre-UI image: %s; avatar pixels over the box %ld\n", r.ui_status().c_str(), covered_wrong);
-        if (r.ui_status().find("did not match") == std::string::npos || r.ui_rejected() != wrong || covered_wrong < covered_before / 2) {
-            std::printf("FAIL: mismatched pre-UI image not rejected\n");
-            ++fails;
-        }
-        // the game's UI layer on its own (transparent except the UI): used through its alpha
-        {
-            ID3D12Resource* layer = make_preui(black);
-            g.begin();
-            auto b0 = tr(layer, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            g.cmd->ResourceBarrier(1, &b0);
-            const float clear0[4] = {0, 0, 0, 0};
-            const float ui[4] = {1, 1, 1, 1};
-            const D3D12_RECT ob{(LONG)(ow * 0.30f), (LONG)(oh * 0.30f), (LONG)(ow * 0.70f), (LONG)(oh * 0.42f)};
-            g.cmd->ClearRenderTargetView(heap2->GetCPUDescriptorHandleForHeapStart(), clear0, 0, nullptr);
-            g.cmd->ClearRenderTargetView(heap2->GetCPUDescriptorHandleForHeapStart(), ui, 1, &ob);
-            auto b1 = tr(layer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            g.cmd->ResourceBarrier(1, &b1);
-            g.submit();
-            g.wait();
-            f.scene_output = layer;
-            for (int i = 0; i < 15 * 12; ++i) {
-                game_frame();
-                r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-            }
-            g.wait();
-            game_frame();
-            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-            g.wait();
-            const long covered_layer = non_white_in_box();
-            std::printf("UI layer image: %s; avatar pixels over the box %ld\n", r.ui_status().c_str(), covered_layer);
-            if (r.ui_status().find("UI layer") == std::string::npos || covered_layer > covered_before / 20) {
-                std::printf("FAIL: UI layer image not used\n");
-                ++fails;
-            }
-        }
-        // a swap chain buffer (an earlier finished frame) must be rejected at once
-        {
-            ID3D12Resource* scb = nullptr;
-            g.sc->GetBuffer(0, __uuidof(ID3D12Resource), (void**)&scb);
-            f.scene_output = scb;
-            game_frame();
-            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
-            g.wait();
-            std::printf("swap chain buffer offered: %s\n", r.ui_status().c_str());
-            if (r.ui_rejected() != scb || r.ui_status().find("screen itself") == std::string::npos) {
-                std::printf("FAIL: swap chain buffer not rejected\n");
-                ++fails;
-            }
-            scb->Release();
-        }
-        // as in MH Rise: no image before the UI exists, the game draws the HUD straight onto the screen buffer in
-        // a later pass. The mod copies the buffer when the game binds it again (ui_capture) and masks with that.
+        // As in the game: there is no image before the HUD. The game records its frame in several command lists (on
+        // several threads, so not in the order they run) and the mod puts the avatar behind the HUD between them
+        // (ui_capture). Two games: (1) the HUD drawn by its own last command list over the finished scene; (2) the
+        // UI drawn first into the screen buffer (transparent elsewhere), then the last list composes scene + UI.
         {
             f.scene_output = nullptr;
             ID3D12DescriptorHeap* game_rtv = nullptr;
             D3D12_DESCRIPTOR_HEAP_DESC hd3{};
             hd3.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-            hd3.NumDescriptors = 4;
+            hd3.NumDescriptors = 2;
             g.dev->CreateDescriptorHeap(&hd3, __uuidof(ID3D12DescriptorHeap), (void**)&game_rtv);
             const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-            D3D12_CPU_DESCRIPTOR_HANDLE hs[2], hud[2]; // the HUD pass uses another view of the buffer
+            D3D12_CPU_DESCRIPTOR_HANDLE hs[2];
             for (UINT i = 0; i < 2; ++i) {
                 ID3D12Resource* b = nullptr;
                 g.sc->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&b);
                 hs[i] = game_rtv->GetCPUDescriptorHandleForHeapStart();
                 hs[i].ptr += (SIZE_T)i * inc;
-                hud[i] = hs[i];
-                hud[i].ptr += (SIZE_T)2 * inc;
                 g.dev->CreateRenderTargetView(b, nullptr, hs[i]);
-                g.dev->CreateRenderTargetView(b, nullptr, hud[i]);
                 b->Release();
             }
             const UINT bi = g.sc->GetCurrentBackBufferIndex();
             ID3D12Resource* bb = nullptr;
             g.sc->GetBuffer(bi, __uuidof(ID3D12Resource), (void**)&bb);
-            bool late_scene = false;
-            auto game_frame_sc = [&]() {
-                g.begin();
+            // the game's command lists: 0 unrelated work, 1 scene, 2 more unrelated work, 3 HUD / composition
+            ID3D12CommandAllocator* ga[4]{};
+            ID3D12GraphicsCommandList* gl[4]{};
+            for (int i = 0; i < 4; ++i) {
+                g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&ga[i]);
+                g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ga[i], nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&gl[i]);
+                gl[i]->Close();
+            }
+            ID3D12Resource* other = make_preui(bg); // something unrelated the game draws into
+            const float transparent[4] = {0, 0, 0, 0};
+            const float half[4] = {0.5f, 0.5f, 0.5f, 0.5f}; // a half transparent white panel (premultiplied)
+            const D3D12_RECT panel{(LONG)(W * 0.30f), (LONG)(H * 0.55f), (LONG)(W * 0.70f), (LONG)(H * 0.62f)};
+            float mixed[4];
+            for (int c = 0; c < 3; ++c) mixed[c] = 0.5f + 0.5f * bg[c];
+            mixed[3] = 1.0f;
+            int game = 1;
+            int tag_ok = 0, frame_no = 0;
+            auto game_frame_lists = [&]() {
+                ++frame_no;
+                uicap::note_frame(1000 + frame_no); // the game thread hands over this frame's data
+                for (int i = 0; i < 4; ++i) {
+                    ga[i]->Reset();
+                    gl[i]->Reset(ga[i], nullptr);
+                }
+                // recorded first, runs last
+                if (game == 1) {
+                    gl[3]->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
+                    gl[3]->ClearRenderTargetView(hs[bi], white, 1, &box);
+                    gl[3]->ClearRenderTargetView(hs[bi], mixed, 1, &panel);
+                    auto x = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                    gl[3]->ResourceBarrier(1, &x);
+                } else {
+                    gl[3]->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
+                    gl[3]->ClearRenderTargetView(hs[bi], bg, 0, nullptr); // scene and UI composed
+                    gl[3]->ClearRenderTargetView(hs[bi], white, 1, &box);
+                    gl[3]->ClearRenderTargetView(hs[bi], mixed, 1, &panel);
+                    auto x = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                    gl[3]->ResourceBarrier(1, &x);
+                }
+                if (uicap::frame_tag() == (uint64_t)(1000 + frame_no)) ++tag_ok;
+                {
+                    auto x = tr(other, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    gl[0]->ResourceBarrier(1, &x);
+                    auto y = tr(other, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    gl[0]->ResourceBarrier(1, &y);
+                    gl[2]->ResourceBarrier(1, &x);
+                    gl[2]->ResourceBarrier(1, &y);
+                }
                 auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                g.cmd->ResourceBarrier(1, &b0);
-                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
-                // another pass before the scene is written: the buffer still holds the previous finished frame
-                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // scene / tonemap pass
-                if (!late_scene) g.cmd->ClearRenderTargetView(hs[bi], bg, 0, nullptr);
-                g.cmd->OMSetRenderTargets(1, &hud[bi], FALSE, nullptr); // HUD pass
-                if (late_scene) g.cmd->ClearRenderTargetView(hud[bi], bg, 0, nullptr); // scene written in the HUD pass
-                g.cmd->ClearRenderTargetView(hud[bi], white, 1, &box);
-                auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-                g.cmd->ResourceBarrier(1, &b1);
-                g.submit();
+                gl[1]->ResourceBarrier(1, &b0);
+                gl[1]->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr);
+                if (game == 1) {
+                    gl[1]->ClearRenderTargetView(hs[bi], bg, 0, nullptr); // the finished scene
+                } else {
+                    gl[1]->ClearRenderTargetView(hs[bi], transparent, 0, nullptr); // the UI layer
+                    gl[1]->ClearRenderTargetView(hs[bi], white, 1, &box);
+                    gl[1]->ClearRenderTargetView(hs[bi], half, 1, &panel);
+                }
+                for (int i = 0; i < 4; ++i) gl[i]->Close();
+                ID3D12CommandList* l0[] = {gl[0]};
+                g.queue->ExecuteCommandLists(1, l0);
+                ID3D12CommandList* l12[] = {gl[1], gl[2]};
+                g.queue->ExecuteCommandLists(2, l12);
+                ID3D12CommandList* l3[] = {gl[3]};
+                g.queue->ExecuteCommandLists(1, l3);
             };
-            f.ui_mask = true;
-            int tag_ok = 0;
-            for (int i = 0; i < 400; ++i) {
-                uicap::note_frame(1000 + i); // the game thread hands over this frame's data
-                game_frame_sc();
-                if (uicap::frame_tag() == (uint64_t)(1000 + i)) ++tag_ok;
-                r.begin_present(true);
+            struct CutCtx {
+                vam::AvatarRenderer* r;
+                const vam::FrameData* f;
+            } cctx{&r, &f};
+            r.set_cut_drawer([](ID3D12Resource* target, int state, void* c) {
+                auto* x = (CutCtx*)c;
+                return x->r->render_at_cut(*x->f, target, state);
+            },
+                             &cctx);
+            auto present = [&](bool ui) {
+                r.begin_present(ui);
                 r.render(f);
                 // an overlay drawn onto the same buffer after the mod (like REFramework's menu)
                 g.wait();
@@ -829,65 +805,80 @@ int main(int argc, char** argv) {
                 g.cmd->ResourceBarrier(1, &o1);
                 g.submit();
                 g.wait();
-                uicap::next_present(); // the swap chain's other buffer is presented before this one is drawn again
-            }
+                uicap::next_present(nullptr); // the swap chain's other buffer is presented before this one is drawn again
+            };
+            // avatar pixels outside the HUD (differ from the background) and in the half transparent panel
+            auto count_px = [&](long& outside, long& in_box, long& in_panel) {
+                const auto px = read_target(g);
+                outside = in_box = in_panel = 0;
+                auto close_to = [&](const uint8_t* q, const float* c) {
+                    return std::abs(q[0] - (int)(c[0] * 255 + 0.5f)) <= 8 && std::abs(q[1] - (int)(c[1] * 255 + 0.5f)) <= 8 &&
+                           std::abs(q[2] - (int)(c[2] * 255 + 0.5f)) <= 8;
+                };
+                for (UINT y = 0; y < H; ++y)
+                    for (UINT x = 0; x < W; ++x) {
+                        const uint8_t* q = &px[((size_t)y * W + x) * 4];
+                        const bool ib = (LONG)x >= box.left && (LONG)x < box.right && (LONG)y >= box.top && (LONG)y < box.bottom;
+                        const bool ip = (LONG)x >= panel.left && (LONG)x < panel.right && (LONG)y >= panel.top && (LONG)y < panel.bottom;
+                        if (ib) in_box += (q[0] < 250 || q[1] < 250 || q[2] < 250) ? 1 : 0;
+                        else if (ip) in_panel += close_to(q, mixed) ? 0 : 1;
+                        else outside += close_to(q, bg) ? 0 : 1;
+                    }
+            };
             ID3D12Resource* keep = g_target;
-            g_target = bb;
-            const long covered_cap = non_white_in_box();
-            const double lc = mean_changed_luma(g, bg);
-            if (!save_backbuffer(g, out + "_hudcopy.png")) ++fails;
-            g_target = keep;
-            std::printf("HUD copy: %s [%s]; avatar pixels over the HUD box %ld; avatar still drawn (luma %.1f)\n", r.ui_status().c_str(),
-                        uicap::status().c_str(), covered_cap, lc);
-            std::printf("frame pairing: %d of 400 frames paired with their own data\n", tag_ok);
-            if (tag_ok < 395) {
+            auto run = [&](int frames, bool ui, const char* name, const char* want, bool check_panel) {
+                for (int i = 0; i < frames; ++i) {
+                    game_frame_lists();
+                    present(ui);
+                }
+                game_frame_lists();
+                r.begin_present(ui);
+                r.render(f);
+                g.wait();
+                g_target = bb;
+                long outside, in_box, in_panel;
+                count_px(outside, in_box, in_panel);
+                if (!save_backbuffer(g, out + "_hud" + std::to_string(game) + (ui ? "" : "_off") + ".png")) ++fails;
+                g_target = keep;
+                uicap::next_present(nullptr);
+                std::printf("%s: %s; avatar pixels outside the HUD %ld, over the opaque HUD box %ld, showing through the half "
+                            "transparent panel %ld\n",
+                            name, r.ui_status().c_str(), outside, in_box, in_panel);
+                const bool behind = in_box <= 20 && outside > 500 && (!check_panel || in_panel > 200);
+                if ((want != nullptr) != behind || (want && r.ui_status().find(want) == std::string::npos)) {
+                    std::printf("FAIL: %s\n", name);
+                    ++fails;
+                }
+            };
+            f.ui_mask = true;
+            run(400, true, "HUD in its own command list", "drawn just before the game's HUD", false);
+            std::printf("frame pairing: %d of %d frames paired with their own data\n", tag_ok, frame_no);
+            if (tag_ok < frame_no - 5) {
                 std::printf("FAIL: frame pairing\n");
                 ++fails;
             }
-            if (covered_cap > covered_before / 50 || r.ui_status().find("screen copy") == std::string::npos || lc < 1.0) {
-                std::printf("FAIL: HUD copy not used\n");
-                ++fails;
-            }
-            // the game changes: the chosen pass now holds the previous frame (avatar included). The mod must notice and
-            // stop hiding the avatar.
-            late_scene = true;
-            // avatar pixels outside the HUD box (differ from the background)
-            auto avatar_px = [&]() {
-                const auto px = read_target(g);
-                long n = 0;
-                for (UINT y = 0; y < H; ++y)
-                    for (UINT x = 0; x < W; ++x) {
-                        if ((LONG)x >= box.left && (LONG)x < box.right && (LONG)y >= box.top && (LONG)y < box.bottom) continue;
-                        const uint8_t* q = &px[((size_t)y * W + x) * 4];
-                        if (std::abs(q[0] - (int)(bg[0] * 255 + 0.5f)) > 8 || std::abs(q[1] - (int)(bg[1] * 255 + 0.5f)) > 8 ||
-                            std::abs(q[2] - (int)(bg[2] * 255 + 0.5f)) > 8)
-                            ++n;
-                    }
-                return n;
+            game = 2; // the game changes: the chosen moment no longer comes before the HUD
+            run(500, true, "UI layer composed at the end", "blended under the game's UI layer", true);
+            // off: nothing is copied or drawn in between
+            auto work = [] {
+                const std::string st = uicap::status();
+                return st.substr(st.rfind("; ") + 2); // copies and drawing in between
             };
-            g_target = bb;
-            const long px_good = avatar_px();
-            g_target = keep;
-            long ll = 1L << 30;
-            for (int i = 0; i < 200; ++i) {
-                game_frame_sc();
-                r.begin_present(true);
-                r.render(f);
-                g.wait();
-                if (i >= 190) { // the darkest of the last frames (an old frame in the copy makes the avatar blink)
-                    g_target = bb;
-                    ll = std::min(ll, avatar_px());
-                    g_target = keep;
-                }
-                uicap::next_present();
-            }
-            std::printf("HUD copy after the game changed: %s; avatar pixels outside the HUD box %ld (fewest of the last 10 frames), %ld before\n",
-                        r.ui_status().c_str(), ll, px_good);
-            if (ll < px_good * 0.9) {
-                std::printf("FAIL: a copy holding the previous frame hides the avatar\n");
+            run(1, false, "UI layering switched off", nullptr, false); // the frame in flight while it is switched off
+            const std::string before = work();
+            run(60, false, "UI layering off", nullptr, false);
+            const std::string after = work();
+            std::printf("hooks with UI layering off: %s -> %s\n", before.c_str(), after.c_str());
+            if (before != after) {
+                std::printf("FAIL: UI layering off still copies or draws\n");
                 ++fails;
             }
-            r.begin_present(false);
+            r.set_cut_drawer(nullptr, nullptr);
+            for (int i = 0; i < 4; ++i) {
+                gl[i]->Release();
+                ga[i]->Release();
+            }
+            other->Release();
             bb->Release();
             game_rtv->Release();
         }
@@ -960,6 +951,106 @@ int main(int argc, char** argv) {
         if (!(lum[0] >= 0 && lum[0] < 0.01f && lum[1] > 0.3f && lum[1] < 0.5f)) {
             std::printf("FAIL: frame brightness\n");
             ++fails;
+        }
+    }
+
+    // 8) weapon models: two copies after the avatar's bones; a frame without their matrices draws no weapon, each
+    //    matrix places one copy, a zero matrix hides it, and the avatar looks the same as without the weapon.
+    {
+        WeaponModel wm;
+        wm.file = "test_blade.fbx";
+        VrmMaterial mat;
+        mat.name = "blade";
+        mat.base_color[0] = 0.9f;
+        mat.base_color[1] = 0.1f;
+        mat.base_color[2] = 0.1f;
+        for (int c = 0; c < 3; ++c) mat.shade_color[c] = mat.base_color[c] * 0.45f; // as load_fbx does
+        mat.double_sided = true;
+        wm.materials.push_back(mat);
+        VrmPrimitive pr;
+        pr.material = 0;
+        // a 4 x 4 x 70 cm bar standing up from the handle
+        const float bx[2] = {-0.02f, 0.02f}, by[2] = {0.0f, 0.7f}, bz[2] = {-0.02f, 0.02f};
+        for (int c = 0; c < 8; ++c) {
+            VrmVertex v{};
+            v.pos[0] = bx[c & 1];
+            v.pos[1] = by[(c >> 1) & 1];
+            v.pos[2] = bz[(c >> 2) & 1];
+            v.normal[0] = v.pos[0] * 25.0f;
+            v.normal[2] = v.pos[2] * 25.0f;
+            v.weights[0] = 1.0f;
+            pr.vertices.push_back(v);
+        }
+        const uint32_t quads[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+        for (auto& q : quads) {
+            pr.indices.insert(pr.indices.end(), {q[0], q[1], q[2], q[0], q[2], q[3]});
+        }
+        wm.primitives.push_back(pr);
+        wm.triangles = 12;
+
+        f.scene_depth = nullptr;
+        f.occlusion = false;
+        f.game_light = false;
+        f.ui_mask = false;
+        f.surfaces.clear();
+        const float bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+        auto shot = [&](const std::vector<Mat4>& palette) {
+            f.palette = palette;
+            clear_backbuffer(g, rtv_heap, bg);
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            return read_target(g);
+        };
+        const auto plain = shot(pal); // avatar only (still the model without a weapon)
+        if (!r.set_model(model, err, &wm, 2)) {
+            std::printf("FAIL: set_model with a weapon: %s\n", err.c_str());
+            ++fails;
+        } else {
+            auto diff = [&](const std::vector<uint8_t>& a, long& left, long& right) {
+                left = right = 0;
+                for (UINT y = 0; y < H; ++y)
+                    for (UINT x = 0; x < W; ++x) {
+                        const size_t i = ((size_t)y * W + x) * 4;
+                        if (std::abs(a[i] - plain[i]) + std::abs(a[i + 1] - plain[i + 1]) + std::abs(a[i + 2] - plain[i + 2]) > 30)
+                            (x < W / 2 ? left : right)++;
+                    }
+            };
+            Mat4 zero{};
+            std::memset(zero.m, 0, sizeof(zero.m));
+            auto p_none = pal;
+            auto p_one = pal;
+            p_one.push_back(Mat4::translation({0.55f, 0.7f, 0.2f}));
+            p_one.push_back(zero);
+            auto p_two = pal;
+            p_two.push_back(Mat4::translation({0.55f, 0.7f, 0.2f}));
+            p_two.push_back(Mat4::translation({-0.55f, 0.7f, 0.2f}) * Mat4::rotation(Quat::axis_angle({0, 0, 1}, 0.4f)));
+            long l0, r0, l1, r1, l2, r2;
+            diff(shot(p_none), l0, r0);
+            diff(shot(p_one), l1, r1);
+            const auto two = shot(p_two);
+            diff(two, l2, r2);
+            if (!save_backbuffer(g, out + "_weapons.png")) ++fails;
+            std::printf("weapon models: changed pixels left/right: no matrices %ld/%ld, main hand %ld/%ld, both hands %ld/%ld\n", l0, r0, l1,
+                        r1, l2, r2);
+            if (!(l0 + r0 == 0 && l1 < 20 && r1 > 300 && l2 > 300 && r2 > 300)) {
+                std::printf("FAIL: weapon models\n");
+                ++fails;
+            }
+            // weapon materials come after the avatar's: a preset for them changes only the weapon
+            f.surfaces.assign(model.materials.size(), surface_presets()[0]);
+            f.surfaces.push_back(surface_presets()[surface_preset_index("Metal")]);
+            long l3, r3;
+            diff(shot(p_two), l3, r3);
+            const auto metal = read_target(g);
+            long changed = 0;
+            for (size_t i = 0; i < metal.size(); i += 4)
+                if (std::abs(metal[i] - two[i]) + std::abs(metal[i + 1] - two[i + 1]) + std::abs(metal[i + 2] - two[i + 2]) > 20) ++changed;
+            std::printf("weapon material preset Metal: %ld pixels changed\n", changed);
+            if (changed < 50) {
+                std::printf("FAIL: weapon material preset\n");
+                ++fails;
+            }
+            f.surfaces.clear();
         }
     }
 

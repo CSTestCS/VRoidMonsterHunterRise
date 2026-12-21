@@ -3,48 +3,79 @@
 #include <windows.h>
 
 #include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 namespace vam::uicap {
 namespace {
 
 constexpr int kMaxBuf = 4;
-constexpr int kResourceBarrierIndex = 26;     // ID3D12GraphicsCommandList vtable slots
+constexpr int kListResetIndex = 10;          // ID3D12GraphicsCommandList vtable slots
+constexpr int kResourceBarrierIndex = 26;
 constexpr int kOmSetRenderTargetsIndex = 46;
+constexpr int kExecuteCommandListsIndex = 10; // ID3D12CommandQueue vtable slot
+constexpr int kRing = 8;                      // the mod's own copy command lists
 
 struct Buf {
-    std::atomic<ID3D12Resource*> res{nullptr};   // swap chain buffer (not AddRef'd: the swap chain keeps it)
-    std::atomic<void*> active_list{nullptr};     // command list in which it is in the render target state
-    std::atomic<bool> fresh{false};              // made a render target, no pass started yet (nothing drawn)
-    // Pass boundaries of the game's frame on this buffer. A "use" starts with a barrier out of PRESENT; each use is
-    // stamped with the present count. Overlays drawn onto the buffer after the mod's own drawing (REFramework's menu)
-    // carry the same stamp as the mod's drawing and are ignored; a use with a newer stamp starts a new frame.
-    std::atomic<int> boundaries{0};
-    std::atomic<unsigned> window{0};             // stamp of the frame being counted
-    std::atomic<unsigned> own_stamp{~0u};        // stamp of the mod's own last drawing into it
-    std::atomic<bool> ignored{false};            // the current use is an overlay after the mod's drawing
-    std::atomic<int> copied{-1};                 // the boundary the copy was taken at in this frame (-1: none)
-    std::atomic<ID3D12Resource*> cap{nullptr};   // the copy, owned here, rests in COPY_DEST
+    std::atomic<ID3D12Resource*> res{nullptr};  // swap chain buffer (not AddRef'd: the swap chain keeps it)
+    std::atomic<unsigned> presented{0};         // stamp of the present that showed it last
+    ID3D12Resource* cap{nullptr};               // the copy, owned here, rests in COPY_DEST (render thread only)
 };
 Buf g_buf[kMaxBuf];
+
+// What a game command list did to the screen buffers, recorded while it was recorded.
+struct ListInfo {
+    uint8_t mask{0};
+    D3D12_RESOURCE_STATES first_before[kMaxBuf]{};
+    D3D12_RESOURCE_STATES last_after[kMaxBuf]{};
+};
+std::mutex g_info_mtx;
+std::unordered_map<void*, ListInfo> g_info;
 
 using PFN_Barrier = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 using PFN_OMSetRenderTargets = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL,
                                                           const D3D12_CPU_DESCRIPTOR_HANDLE*);
+using PFN_Reset = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+using PFN_Execute = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 PFN_Barrier g_orig_barrier = nullptr;
 PFN_OMSetRenderTargets g_orig_omset = nullptr;
+PFN_Reset g_orig_reset = nullptr;
+PFN_Execute g_orig_execute = nullptr;
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_installed{false};
-std::atomic<int> g_only{-1};
+std::atomic<ID3D12CommandQueue*> g_queue{nullptr};
 // frame pairing: the newest frame the game thread had handed over when the game started recording its next frame
 std::atomic<uint64_t> g_latest_push{0};
 std::atomic<uint64_t> g_tag{0};
 std::atomic<bool> g_tag_pending{false};
 std::atomic<void*> g_overlay_list{nullptr};
-std::atomic<void*> g_own[4]{};
-std::atomic<unsigned long long> g_starts{0};   // frames started on a screen buffer (barrier out of PRESENT)
-std::atomic<unsigned long long> g_rt{0};       // screen buffer moved to render target
-std::atomic<unsigned long long> g_copies{0};
+std::atomic<void*> g_own[8]{};
 std::atomic<unsigned> g_present{1};
+
+// the frame being submitted (g_mtx)
+std::mutex g_mtx;
+unsigned g_win_stamp{0};   // present stamp of the frame being counted
+int g_win_buf{-1};         // the screen buffer it is drawn into
+int g_cut{0};              // game lists submitted in it so far
+int g_prev_cuts{0};        // the previous frame's count
+D3D12_RESOURCE_STATES g_state{D3D12_RESOURCE_STATE_PRESENT}; // the buffer's state after the lists so far
+int g_copy_cut{0};
+int g_draw_cut{0};
+DrawFn g_draw_fn{nullptr};
+void* g_draw_ctx{nullptr};
+int g_copied_cut{0};
+int g_copied_buf{-1};
+bool g_drew{false};
+unsigned long long g_frames{0}, g_lists{0}, g_copies{0}, g_draws{0}, g_overlays{0};
+
+// copy command lists (g_mtx)
+ID3D12Device* g_device{nullptr};
+ID3D12CommandAllocator* g_alloc[kRing]{};
+ID3D12GraphicsCommandList* g_list[kRing]{};
+ID3D12Fence* g_fence{nullptr};
+UINT64 g_fence_value[kRing]{};
+UINT64 g_fence_next{0};
+int g_ring_pos{0};
 
 bool is_own(void* list) {
     for (auto& o : g_own)
@@ -69,22 +100,6 @@ int find_buf(ID3D12Resource* r) {
     return -1;
 }
 
-// A pass boundary in `self` while buffer b is a render target there: copy it (it is in RENDER_TARGET now).
-void boundary(ID3D12GraphicsCommandList* self, Buf& b) {
-    const int k = b.boundaries.fetch_add(1);
-    if (k >= kSlots || k != g_only.load(std::memory_order_relaxed)) return;
-    ID3D12Resource* src = b.res.load();
-    ID3D12Resource* dst = b.cap.load();
-    if (src == nullptr || dst == nullptr) return;
-    const D3D12_RESOURCE_BARRIER b0 = transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const D3D12_RESOURCE_BARRIER b1 = transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    g_orig_barrier(self, 1, &b0); // the original: our own hook must not see these
-    self->CopyResource(dst, src);
-    g_orig_barrier(self, 1, &b1);
-    b.copied = k;
-    g_copies.fetch_add(1, std::memory_order_relaxed);
-}
-
 // The first command the game records after a present belongs to the frame it renders next (not to an overlay).
 void maybe_tag(void* self) {
     if (!g_tag_pending.load(std::memory_order_relaxed) || is_own(self) || self == g_overlay_list.load(std::memory_order_relaxed)) return;
@@ -93,52 +108,24 @@ void maybe_tag(void* self) {
 
 void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, const D3D12_RESOURCE_BARRIER* bs) {
     if (bs != nullptr && g_installed.load(std::memory_order_relaxed)) {
-        // an overlay drawn after the mod (REFramework's menu) starts with a screen buffer leaving PRESENT
-        bool overlay = false;
+        // an overlay drawn after the mod (REFramework's menu) starts with the presented buffer leaving PRESENT
         for (UINT i = 0; i < n; ++i)
-            if (bs[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && bs[i].Transition.StateBefore == D3D12_RESOURCE_STATE_PRESENT &&
-                find_buf(bs[i].Transition.pResource) >= 0) {
+            if (bs[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && bs[i].Transition.StateBefore == D3D12_RESOURCE_STATE_PRESENT) {
                 const int bi = find_buf(bs[i].Transition.pResource);
-                if (g_present.load() == g_buf[bi].own_stamp.load()) overlay = true;
+                if (bi >= 0 && g_buf[bi].presented.load() == g_present.load()) g_overlay_list = self;
             }
-        if (overlay) g_overlay_list = self;
         maybe_tag(self);
-        if (is_own(self))
-            for (UINT i = 0; i < n; ++i)
-                if (bs[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                    const int bi = find_buf(bs[i].Transition.pResource);
-                    if (bi >= 0) g_buf[bi].own_stamp = g_present.load();
-                }
-    }
-    if (g_enabled.load(std::memory_order_relaxed) && bs != nullptr) {
-        const bool own = is_own(self);
-        for (UINT i = 0; i < n; ++i) {
-            const auto& x = bs[i];
-            if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || x.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) continue;
-            const int bi = find_buf(x.Transition.pResource);
-            if (bi < 0) continue;
-            Buf& b = g_buf[bi];
-            const unsigned now = g_present.load();
-            if (own) continue;
-            if (x.Transition.StateBefore == D3D12_RESOURCE_STATE_PRESENT) {
-                g_starts.fetch_add(1, std::memory_order_relaxed);
-                b.active_list = nullptr;
-                b.ignored = now == b.own_stamp.load();
-                if (!b.ignored && b.window.load() != now) {
-                    b.window = now; // the game's next frame on this buffer
-                    b.boundaries = 0;
-                    b.copied = -1;
-                }
-            }
-            if (b.ignored.load()) continue;
-            if (x.Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET && b.active_list.load() == self) {
-                if (!b.fresh.exchange(false)) boundary(self, b); // last chance: still a render target until this runs
-                b.active_list = nullptr;
-            }
-            if (x.Transition.StateAfter == D3D12_RESOURCE_STATE_RENDER_TARGET && x.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                b.active_list = self;
-                b.fresh = true;
-                g_rt.fetch_add(1, std::memory_order_relaxed);
+        if (g_enabled.load(std::memory_order_relaxed) && !is_own(self)) {
+            for (UINT i = 0; i < n; ++i) {
+                const auto& x = bs[i];
+                if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || (x.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) continue;
+                const int bi = find_buf(x.Transition.pResource);
+                if (bi < 0) continue;
+                std::lock_guard lk{g_info_mtx};
+                ListInfo& li = g_info[self];
+                if (!(li.mask & (1u << bi))) li.first_before[bi] = x.Transition.StateBefore;
+                li.mask |= (uint8_t)(1u << bi);
+                li.last_after[bi] = x.Transition.StateAfter;
             }
         }
     }
@@ -148,14 +135,133 @@ void STDMETHODCALLTYPE hook_barrier(ID3D12GraphicsCommandList* self, UINT n, con
 void STDMETHODCALLTYPE hook_omset(ID3D12GraphicsCommandList* self, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
                                   const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
     if (g_installed.load(std::memory_order_relaxed)) maybe_tag(self);
-    if (g_enabled.load(std::memory_order_relaxed) && !is_own(self)) {
-        for (auto& b : g_buf)
-            if (b.active_list.load(std::memory_order_relaxed) == self) {
-                // the first pass after the buffer became a render target starts drawing into it: nothing to copy yet
-                if (!b.fresh.exchange(false)) boundary(self, b);
-            }
-    }
     g_orig_omset(self, n, rts, single, ds);
+}
+
+HRESULT STDMETHODCALLTYPE hook_reset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
+    if (g_enabled.load(std::memory_order_relaxed)) {
+        std::lock_guard lk{g_info_mtx};
+        g_info.erase(self);
+    }
+    return g_orig_reset(self, a, p);
+}
+
+bool ensure_ring() {
+    if (g_fence) return true;
+    ID3D12CommandQueue* q = g_queue.load();
+    if (q == nullptr || FAILED(q->GetDevice(__uuidof(ID3D12Device), (void**)&g_device)) || g_device == nullptr) return false;
+    g_device->Release(); // the game keeps the device
+    if (FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g_fence))) {
+        g_fence = nullptr;
+        return false;
+    }
+    for (int i = 0; i < kRing; ++i) {
+        if (FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&g_alloc[i])) ||
+            FAILED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_alloc[i], nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                               (void**)&g_list[i])))
+            return false;
+        g_list[i]->Close();
+        add_own_list(g_list[i]);
+    }
+    return true;
+}
+
+// Copies buffer b (in `state`) into its copy texture, run on the queue right now (g_mtx held).
+void submit_copy(ID3D12CommandQueue* q, int b, D3D12_RESOURCE_STATES state) {
+    ID3D12Resource* src = g_buf[b].res.load();
+    ID3D12Resource* dst = g_buf[b].cap;
+    if (src == nullptr || dst == nullptr || !ensure_ring()) return;
+    const int r = g_ring_pos;
+    g_ring_pos = (g_ring_pos + 1) % kRing;
+    if (g_fence->GetCompletedValue() < g_fence_value[r]) return; // still running (8 frames ago): skip this one
+    if (FAILED(g_alloc[r]->Reset()) || FAILED(g_list[r]->Reset(g_alloc[r], nullptr))) return;
+    const bool move = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (move) {
+        const D3D12_RESOURCE_BARRIER b0 = transition(src, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g_list[r]->ResourceBarrier(1, &b0);
+    }
+    g_list[r]->CopyResource(dst, src);
+    if (move) {
+        const D3D12_RESOURCE_BARRIER b1 = transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        g_list[r]->ResourceBarrier(1, &b1);
+    }
+    g_list[r]->Close();
+    ID3D12CommandList* l[] = {g_list[r]};
+    g_orig_execute(q, 1, l);
+    g_fence_value[r] = ++g_fence_next;
+    q->Signal(g_fence, g_fence_value[r]);
+    ++g_copies;
+}
+
+void STDMETHODCALLTYPE hook_execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    if (q != g_queue.load(std::memory_order_relaxed) || !g_enabled.load(std::memory_order_relaxed) || n == 0 || lists == nullptr) {
+        g_orig_execute(q, n, lists);
+        return;
+    }
+    for (UINT i = 0; i < n; ++i)
+        if (is_own(lists[i])) {
+            g_orig_execute(q, n, lists);
+            return;
+        }
+    std::unique_lock lk{g_mtx};
+    UINT start = 0;
+    for (UINT i = 0; i < n; ++i) {
+        ListInfo li;
+        {
+            std::lock_guard ik{g_info_mtx};
+            if (auto it = g_info.find(lists[i]); it != g_info.end()) {
+                li = it->second;
+                g_info.erase(it);
+            }
+        }
+        const unsigned now = g_present.load();
+        bool overlay = false;
+        for (int b = 0; b < kMaxBuf; ++b)
+            if ((li.mask & (1u << b)) && g_buf[b].presented.load() == now) overlay = true;
+        if (overlay) {
+            ++g_overlays;
+            continue;
+        }
+        if (g_win_stamp != now) {
+            if (li.mask == 0) continue; // the frame has not reached the screen buffer yet
+            g_win_stamp = now;
+            g_win_buf = 0;
+            while (!(li.mask & (1u << g_win_buf))) ++g_win_buf;
+            g_cut = 0;
+            g_state = D3D12_RESOURCE_STATE_PRESENT;
+            ++g_frames;
+        }
+        const int wb = g_win_buf;
+        const int t = g_prev_cuts - g_cut; // this list's cut, counted back from the end
+        ++g_cut;
+        ++g_lists;
+        const bool do_copy = g_copy_cut > 0 && t == g_copy_cut && g_buf[wb].cap != nullptr;
+        const bool do_draw = g_draw_cut > 0 && t == g_draw_cut && g_draw_fn != nullptr && !g_drew;
+        if (do_copy || do_draw) {
+            const D3D12_RESOURCE_STATES state = (li.mask & (1u << wb)) ? li.first_before[wb] : g_state;
+            if (i > start) g_orig_execute(q, i - start, lists + start);
+            start = i;
+            if (do_draw) {
+                ID3D12Resource* bb = g_buf[wb].res.load();
+                const DrawFn fn = g_draw_fn;
+                void* ctx = g_draw_ctx;
+                lk.unlock(); // the drawing submits the mod's own list through this hook
+                const bool drew = bb != nullptr && fn(bb, (int)state, ctx);
+                lk.lock();
+                if (drew) {
+                    g_drew = true;
+                    ++g_draws;
+                }
+            }
+            if (do_copy) { // after the avatar, if it was drawn here: then the rest of the frame should only add the HUD
+                submit_copy(q, wb, state);
+                g_copied_cut = t;
+                g_copied_buf = wb;
+            }
+        }
+        if (li.mask & (1u << wb)) g_state = li.last_after[wb];
+    }
+    if (start < n) g_orig_execute(q, n - start, lists + start);
 }
 
 bool patch(void** slot, void* fn, void** orig) {
@@ -171,29 +277,37 @@ bool patch(void** slot, void* fn, void** orig) {
 
 } // namespace
 
-bool install(ID3D12GraphicsCommandList* list) {
+bool install(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue) {
+    if (queue) g_queue = queue;
     if (g_installed.load()) return true;
-    if (list == nullptr) return false;
-    void** vtable = *(void***)list;
-    void* ob = nullptr;
-    void* oo = nullptr;
+    if (list == nullptr || queue == nullptr) return false;
+    void** vt = *(void***)list;
+    void** qvt = *(void***)queue;
     // set the originals before the hooks can run
-    g_orig_barrier = (PFN_Barrier)vtable[kResourceBarrierIndex];
-    g_orig_omset = (PFN_OMSetRenderTargets)vtable[kOmSetRenderTargetsIndex];
-    if (!patch(&vtable[kResourceBarrierIndex], (void*)&hook_barrier, &ob)) return false;
-    if (!patch(&vtable[kOmSetRenderTargetsIndex], (void*)&hook_omset, &oo)) {
-        void* dummy = nullptr;
-        patch(&vtable[kResourceBarrierIndex], ob, &dummy);
-        return false;
-    }
+    g_orig_barrier = (PFN_Barrier)vt[kResourceBarrierIndex];
+    g_orig_omset = (PFN_OMSetRenderTargets)vt[kOmSetRenderTargetsIndex];
+    g_orig_reset = (PFN_Reset)vt[kListResetIndex];
+    g_orig_execute = (PFN_Execute)qvt[kExecuteCommandListsIndex];
+    void* o = nullptr;
+    if (!patch(&vt[kResourceBarrierIndex], (void*)&hook_barrier, &o)) return false;
+    patch(&vt[kOmSetRenderTargetsIndex], (void*)&hook_omset, &o);
+    patch(&vt[kListResetIndex], (void*)&hook_reset, &o);
+    patch(&qvt[kExecuteCommandListsIndex], (void*)&hook_execute, &o);
     g_installed = true;
     return true;
 }
 
 void set_enabled(bool on) {
     const bool was = g_enabled.exchange(on && g_installed.load());
-    if (was && !on)
-        for (auto& b : g_buf) b.active_list = nullptr;
+    if (was != g_enabled.load()) {
+        {
+            std::lock_guard ik{g_info_mtx};
+            g_info.clear();
+        }
+        std::lock_guard lk{g_mtx};
+        g_win_stamp = 0;
+        g_prev_cuts = 0;
+    }
 }
 
 void add_own_list(void* list) {
@@ -208,71 +322,96 @@ void set_buffers(const std::vector<ID3D12Resource*>& buffers) {
     for (int i = 0; i < kMaxBuf; ++i) {
         ID3D12Resource* want = i < (int)buffers.size() ? buffers[i] : nullptr;
         if (g_buf[i].res.load() == want) continue;
-        g_buf[i].active_list = nullptr;
-        g_buf[i].boundaries = 0;
-        g_buf[i].copied = -1;
+        std::lock_guard lk{g_mtx};
         g_buf[i].res = want;
+        if (g_buf[i].cap) {
+            g_buf[i].cap->Release(); // GPU idle: only changes after a reset
+            g_buf[i].cap = nullptr;
+        }
     }
 }
 
-void next_present() {
-    g_present.fetch_add(1);
+FrameInfo next_present(ID3D12Resource* presented) {
+    FrameInfo fi;
+    std::lock_guard lk{g_mtx};
+    const unsigned now = g_present.load();
+    const int pb = find_buf(presented);
+    if (g_win_stamp == now) {
+        fi.cuts = g_cut;
+        g_prev_cuts = g_cut;
+    }
+    fi.drew = g_drew;
+    if (g_copied_cut > 0 && g_copied_buf >= 0 && g_copied_buf == pb) {
+        fi.copied_cut = g_copied_cut;
+        fi.copy = g_buf[pb].cap;
+    }
+    g_copied_cut = 0;
+    g_copied_buf = -1;
+    g_drew = false;
+    // the copy textures are made here, on the render thread
+    if (g_copy_cut > 0 && g_enabled.load() && g_queue.load()) {
+        if (!g_device) ensure_ring();
+        for (auto& b : g_buf) {
+            ID3D12Resource* r = b.res.load();
+            if (r == nullptr || b.cap != nullptr || g_device == nullptr) continue;
+            const auto bd = r->GetDesc();
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = bd.Width;
+            rd.Height = bd.Height;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = bd.Format;
+            rd.SampleDesc.Count = 1;
+            if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         __uuidof(ID3D12Resource), (void**)&b.cap)))
+                b.cap = nullptr;
+        }
+    }
+    const unsigned next = g_present.fetch_add(1) + 1;
+    if (pb >= 0) g_buf[pb].presented = next;
     g_overlay_list = nullptr;
     g_tag_pending = true;
+    return fi;
+}
+
+void set_copy_cut(int cut) {
+    std::lock_guard lk{g_mtx};
+    g_copy_cut = cut;
+}
+
+void set_draw_cut(int cut, DrawFn fn, void* ctx) {
+    std::lock_guard lk{g_mtx};
+    g_draw_cut = cut;
+    g_draw_fn = fn;
+    g_draw_ctx = ctx;
 }
 
 void note_frame(uint64_t id) { g_latest_push = id; }
 uint64_t frame_tag() { return g_tag.load(); }
 
-void set_only_slot(int slot) { g_only = slot; }
-
-ID3D12Resource* take_capture(ID3D12Device* dev, ID3D12Resource* bb, int slot, int& boundaries) {
-    boundaries = 0;
-    const int bi = find_buf(bb);
-    if (bi < 0) return nullptr;
-    Buf& b = g_buf[bi];
-    boundaries = b.boundaries.load();
-    const int copied = b.copied.exchange(-1);
-    const auto bd = bb->GetDesc();
-    ID3D12Resource* c = b.cap.load();
-    if (c != nullptr) {
-        const auto cd = c->GetDesc();
-        if (cd.Width != bd.Width || cd.Height != bd.Height || cd.Format != bd.Format) return nullptr; // until reset()
-    } else if (g_only.load() >= 0) {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = bd.Width;
-        rd.Height = bd.Height;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = bd.Format;
-        rd.SampleDesc.Count = 1;
-        ID3D12Resource* r = nullptr;
-        if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                   __uuidof(ID3D12Resource), (void**)&r)))
-            b.cap = r;
-        return nullptr;
-    }
-    if (slot < 0 || copied != slot) return nullptr;
-    return c;
-}
-
 void reset() {
+    std::lock_guard lk{g_mtx};
     for (auto& b : g_buf) {
         b.res = nullptr;
-        b.active_list = nullptr;
-        b.boundaries = 0;
-        b.copied = -1;
-        if (ID3D12Resource* r = b.cap.exchange(nullptr)) r->Release();
+        b.presented = 0;
+        if (b.cap) b.cap->Release();
+        b.cap = nullptr;
     }
+    g_win_stamp = 0;
+    g_prev_cuts = 0;
+    g_copied_cut = 0;
+    g_copied_buf = -1;
 }
 
 std::string status() {
     if (!g_installed.load()) return "not installed";
-    return std::to_string(g_starts.load()) + " frames started on the screen buffers, " + std::to_string(g_rt.load()) +
-           " drawn into, " + std::to_string(g_copies.load()) + " copies";
+    std::lock_guard lk{g_mtx};
+    return std::to_string(g_frames) + " frames, " + std::to_string(g_lists) + " game command lists after the screen buffer was first used, " +
+           std::to_string(g_prev_cuts) + " in the last frame; " + std::to_string(g_copies) + " copies, " + std::to_string(g_draws) +
+           " drawn between the game's lists";
 }
 
 } // namespace vam::uicap

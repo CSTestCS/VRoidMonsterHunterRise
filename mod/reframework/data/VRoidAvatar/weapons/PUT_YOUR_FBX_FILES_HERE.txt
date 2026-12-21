@@ -1,0 +1,9 @@
+Put .fbx weapon models in this folder, then pick one in the REFramework menu
+(Insert key) > VRoid Avatar > Weapon models.
+
+- The model's origin (0, 0, 0) is the handle: that point goes where the game holds the weapon.
+- Binary and text (ASCII) FBX 7.x files work (Blender: File > Export > FBX). Textures can be embedded
+  ("Path Mode: Copy" with the box next to it ticked) or sit next to the .fbx file.
+- The model replaces the hunter's weapon when "Show the hunter's weapon" (Hunter section) is off.
+  With two weapons (dual blades, shield and so on) the model is shown in both hands.
+- If it points the wrong way or is the wrong size, use Position / Rotation / Size in the same menu section.
