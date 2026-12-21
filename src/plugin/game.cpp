@@ -890,7 +890,7 @@ void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Reso
             m_scanned = false;
         }
     }
-    for (int step = 0; step < 4 && !m_scanned && !m_overlays.empty(); ++step) {
+    for (int step = 0; step < 1 && !m_scanned && !m_overlays.empty(); ++step) {
         if (m_scan_layer >= m_overlays.size()) {
             m_scanned = true;
             m_cooldown = 0;
@@ -983,6 +983,8 @@ void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Reso
         if (m_resource) m_resource->AddRef();
         if (found) re::log_info("UI layering: trying %s", where.c_str());
     }
+    // nothing to choose from: look again only rarely (the search reads a lot of memory)
+    m_cooldown = found ? 600 : (m_scanned ? 1800 : 240);
     m_status = (found ? "using " + where : std::string{"nothing usable found"}) + " [" + std::to_string(m_overlays.size()) +
                " UI/output layers" + (m_scanned ? "" : ", still searching") + "; " + tried + "]";
 }
@@ -1017,53 +1019,130 @@ std::string lower_copy(std::string s) {
 }
 } // namespace
 
-void HunterWetness::update(const std::vector<void*>& meshes) {
-    if (--m_cooldown > 0) return;
-    m_cooldown = 10;
-    if (meshes != m_meshes) {
-        // find the wetness variables once per set of meshes
-        m_meshes = meshes;
-        m_vars.clear();
-        for (void* mesh : meshes) {
-            if (!re::is_managed(mesh)) continue;
-            const auto t = re::type_of(mesh);
-            const auto m_num = re::find_method(t, "get_MaterialNum");
-            const auto m_vnum = re::find_method(t, "getMaterialVariableNum");
-            const auto m_vname = re::find_method(t, "getMaterialVariableName");
-            if (!m_num || !m_vnum || !m_vname) continue;
-            uint32_t mats = 0;
-            const auto rn = re::invoke(m_num, mesh);
-            if (!rn.ok) continue;
-            std::memcpy(&mats, rn.bytes, 4);
-            for (uint32_t mi = 0; mi < mats && mi < 64; ++mi) {
-                void* a1[] = {(void*)(uintptr_t)mi};
-                const auto rv = re::invoke(m_vnum, mesh, a1, 1);
-                if (!rv.ok) continue;
-                uint32_t vars = 0;
-                std::memcpy(&vars, rv.bytes, 4);
-                for (uint32_t vi = 0; vi < vars && vi < 256; ++vi) {
-                    void* a2[] = {(void*)(uintptr_t)mi, (void*)(uintptr_t)vi};
-                    const std::string name = re::read_string(re::invoke(m_vname, mesh, a2, 2).ptr());
-                    const std::string ln = lower_copy(name);
-                    if (ln.find("wet") == std::string::npos) continue;
-                    if (ln.find("color") != std::string::npos || ln.find("map") != std::string::npos || ln.find("tex") != std::string::npos)
-                        continue;
-                    m_vars.push_back({mesh, mi, vi, name});
-                    break; // one per material is enough
+namespace {
+bool wet_name(const std::string& n) {
+    const std::string l = lower_copy(n);
+    return l.find("wet") != std::string::npos && l.find("color") == std::string::npos && l.find("tex") == std::string::npos;
+}
+bool numeric_type(const std::string& t) { return t == "System.Single" || t == "System.Boolean" || t == "System.Int32" || t == "System.Double"; }
+
+float field_value(const re::FieldInfo& f, void* obj, bool& ok) {
+    ok = false;
+    void* d = re::field_data(f, obj);
+    if (d == nullptr || !re::readable(d, 8)) return 0.0f;
+    ok = true;
+    if (f.type_name == "System.Single") return *(const float*)d;
+    if (f.type_name == "System.Double") return (float)*(const double*)d;
+    if (f.type_name == "System.Boolean") return *(const uint8_t*)d ? 1.0f : 0.0f;
+    return (float)*(const int32_t*)d;
+}
+} // namespace
+
+void HunterWetness::update(void* player, const std::vector<void*>& meshes) {
+    // 1) a field on the player (snow.player.PlayerBase and its parents), or on an object it holds, named "*wet*"
+    if (player != m_player) {
+        m_player = player;
+        m_have_field = false;
+        if (player && re::is_managed(player)) {
+            const auto fields = re::instance_fields(player);
+            for (const auto& f : fields) {
+                if (wet_name(f.name) && numeric_type(f.type_name)) {
+                    m_field = f;
+                    m_field_owner = player;
+                    m_have_field = true;
+                    break;
                 }
             }
-        }
-        if (m_vars.empty()) {
-            m_source = meshes.empty() ? "hunter's meshes not found yet" : "the hunter's materials have no wetness value";
-            re::log_info("Wetness: %s (%zu meshes)", m_source.c_str(), meshes.size());
-        } else {
-            re::log_info("Wetness: %zu material values, e.g. '%s'", m_vars.size(), m_vars[0].name.c_str());
+            // one level down: objects whose field or type name says "wet"
+            for (const auto& f : fields) {
+                if (m_have_field) break;
+                if (!(wet_name(f.name) || wet_name(f.type_name)) || numeric_type(f.type_name)) continue;
+                void* d = re::field_data(f, player);
+                void* obj = nullptr;
+                if (d == nullptr || !re::safe_read((uintptr_t)d, obj) || !re::is_managed(obj)) continue;
+                for (const auto& g2 : re::instance_fields(obj)) {
+                    if (numeric_type(g2.type_name) && (wet_name(g2.name) || lower_copy(g2.name).find("rate") != std::string::npos ||
+                                                       lower_copy(g2.name).find("value") != std::string::npos)) {
+                        m_field = g2;
+                        m_field.name = f.name + "." + g2.name;
+                        m_field_owner = obj;
+                        m_have_field = true;
+                        break;
+                    }
+                }
+            }
+            re::log_info("Wetness: %s on the player (%zu fields looked at)", m_have_field ? m_field.name.c_str() : "no wet field",
+                         fields.size());
         }
     }
+
+    // new meshes: queue them (each mesh pointer is looked through once)
+    for (void* mesh : meshes) {
+        if (std::find(m_known.begin(), m_known.end(), mesh) != m_known.end()) continue;
+        m_known.push_back(mesh);
+        if (!re::is_managed(mesh)) continue;
+        const auto rn = re::call(mesh, "get_MaterialNum");
+        if (!rn.ok) continue;
+        uint32_t mats = 0;
+        std::memcpy(&mats, rn.bytes, 4);
+        if (mats > 0 && mats < 64) m_pending.push_back({mesh, mats, 0, 0, 0});
+    }
+    if (m_known.size() > 256) m_known.erase(m_known.begin(), m_known.begin() + 128);
+
+    // look through at most 16 variable names per frame
+    int budget = 16;
+    while (budget > 0 && !m_pending.empty()) {
+        auto& p = m_pending.front();
+        if (!re::is_managed(p.mesh) || p.material >= p.materials) {
+            m_pending.erase(m_pending.begin());
+            continue;
+        }
+        if (p.vars == 0) {
+            void* a1[] = {(void*)(uintptr_t)p.material};
+            const auto rv = re::call_args(p.mesh, "getMaterialVariableNum", a1, 1);
+            uint32_t n = 0;
+            if (rv.ok) std::memcpy(&n, rv.bytes, 4);
+            if (n == 0 || n > 512) {
+                ++p.material;
+                continue;
+            }
+            p.vars = n;
+            p.var = 0;
+            --budget;
+        }
+        void* a2[] = {(void*)(uintptr_t)p.material, (void*)(uintptr_t)p.var};
+        const std::string name = re::read_string(re::call_args(p.mesh, "getMaterialVariableName", a2, 2).ptr());
+        --budget;
+        const std::string ln = lower_copy(name);
+        bool next_material = false;
+        if (ln.find("wet") != std::string::npos && ln.find("color") == std::string::npos && ln.find("map") == std::string::npos &&
+            ln.find("tex") == std::string::npos) {
+            m_vars.push_back({p.mesh, p.material, p.var, name});
+            re::log_info("Wetness: hunter material value '%s'", name.c_str());
+            next_material = true; // one per material is enough
+        }
+        if (next_material || ++p.var >= p.vars) {
+            ++p.material;
+            p.vars = 0;
+        }
+    }
+    m_vars.erase(std::remove_if(m_vars.begin(), m_vars.end(), [](const Var& v) { return !re::is_managed(v.mesh); }), m_vars.end());
+
+    if (--m_cooldown > 0) return;
+    m_cooldown = 10;
     float best = 0.0f;
     bool any = false;
+    if (m_have_field && re::is_managed(m_field_owner)) {
+        bool ok = false;
+        float v = field_value(m_field, m_field_owner, ok);
+        if (ok && std::isfinite(v)) {
+            if (v > 1.0f && v <= 100.0f) v /= 100.0f; // percent
+            m_value = std::clamp(v, 0.0f, 1.0f);
+            m_source = "from the player's '" + m_field.name + "'";
+            return;
+        }
+    }
     for (const auto& v : m_vars) {
-        if (!re::is_managed(v.mesh)) continue;
         void* a2[] = {(void*)(uintptr_t)v.material, (void*)(uintptr_t)v.index};
         float f = 0;
         if (result_float(re::call_args(v.mesh, "getMaterialFloat", a2, 2), f)) {
@@ -1071,7 +1150,13 @@ void HunterWetness::update(const std::vector<void*>& meshes) {
             any = true;
         }
     }
-    if (!m_vars.empty()) m_source = any ? "from the hunter's '" + m_vars[0].name + "'" : "the hunter's wetness value could not be read";
+    if (!m_vars.empty()) {
+        m_source = any ? "from the hunter's '" + m_vars[0].name + "'" : "the hunter's wetness value could not be read";
+    } else if (!m_pending.empty()) {
+        m_source = "looking through the hunter's materials";
+    } else {
+        m_source = meshes.empty() ? "hunter's meshes not found yet" : "the hunter's materials have no wetness value";
+    }
     m_value = std::clamp(best, 0.0f, 1.0f);
 }
 

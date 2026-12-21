@@ -109,6 +109,33 @@ InvokeResult call_args(void* obj, const char* method, void** args, unsigned int 
     return invoke(method_on_object(obj, method), obj, args, nargs);
 }
 
+std::vector<FieldInfo> instance_fields(void* managed) {
+    std::vector<FieldInfo> out;
+    auto t = type_of(managed);
+    const auto* td = sdk()->type_definition;
+    const auto* fd = sdk()->field;
+    for (int depth = 0; t != nullptr && depth < 12; ++depth, t = td->get_parent_type(t)) {
+        const unsigned int n = td->get_num_fields(t);
+        if (n == 0 || n > 4096) continue;
+        std::vector<REFrameworkFieldHandle> fs(n);
+        unsigned int count = 0;
+        if (td->get_fields(t, fs.data(), (unsigned int)(n * sizeof(REFrameworkFieldHandle)), &count) != REFRAMEWORK_ERROR_NONE) continue;
+        if (count > n) count = n;
+        for (unsigned int i = 0; i < count; ++i) {
+            const auto f = fs[i];
+            if (f == nullptr || fd->is_static(f)) continue;
+            const char* nm = fd->get_name(f);
+            out.push_back({f, nm ? nm : "", type_name(fd->get_type(f)), false});
+        }
+    }
+    return out;
+}
+
+void* field_data(const FieldInfo& f, void* obj) {
+    if (obj == nullptr || f.handle == nullptr) return nullptr;
+    return sdk()->field->get_data_raw(f.handle, obj, f.value_type_owner);
+}
+
 InvokeResult call(void* obj, const char* method, void* arg0) {
     if (!is_managed(obj)) return {};
     void* a[1] = {arg0};

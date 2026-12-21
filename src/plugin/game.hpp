@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../core/math.hpp"
+#include "re_api.hpp"
 #include "../core/retarget.hpp"
 #include "../core/skeleton_map.hpp"
 
@@ -46,6 +47,7 @@ public:
     void set_needed_joints(const std::vector<int>& joints) { m_needed = joints; }
 
     void* game_object() const { return m_game_object; }
+    void* player() const { return m_player; }
     void* transform() const { return m_transform; }
     void* skeleton_transform() const { return m_skel_transform; }
     // What was found (for the status report)
@@ -130,7 +132,8 @@ CameraSnapshot read_camera();
 // variable whose name contains "wet"), so the avatar soaks and dries with the hunter.
 class HunterWetness {
 public:
-    void update(const std::vector<void*>& meshes);
+    // Cheap per call: the material variable names are looked up a few at a time, each mesh only once.
+    void update(void* player, const std::vector<void*>& meshes);
     float value() const { return m_value; }
     const std::string& source() const { return m_source; }
 
@@ -141,7 +144,20 @@ private:
         uint32_t index;
         std::string name;
     };
-    std::vector<void*> m_meshes;
+    struct Pending { // a mesh whose material variables are being looked through
+        void* mesh;
+        uint32_t materials;
+        uint32_t material;
+        uint32_t vars;   // in the current material (0 = not read yet)
+        uint32_t var;
+    };
+    // a field on the player object (or an object it holds) whose name contains "wet"
+    void* m_player{nullptr};
+    void* m_field_owner{nullptr};
+    re::FieldInfo m_field{};
+    bool m_have_field{false};
+    std::vector<void*> m_known;  // meshes already looked through (or being looked through)
+    std::vector<Pending> m_pending;
     std::vector<Var> m_vars;
     float m_value{0.0f};
     int m_cooldown{0};

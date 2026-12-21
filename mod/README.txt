@@ -58,8 +58,9 @@ MATERIALS & WATER (menu "Materials & water")
     Glossy       plastic, latex, lacquer
     Fur / wool   very soft; soaks up water
     Unlit        no lighting (glowing parts)
-  Wetness "Follow the hunter" copies the wetness the game gives your hunter (the line
-  "Current wetness" says where it is read from); "Fixed" lets you set it yourself.
+  Wetness "Follow the hunter" looks for a wetness value on your hunter (a field or material value
+  named "wet"); the line "Current wetness" says where it is read from, or that none was found.
+  "Fixed" lets you set it yourself.
   Thin cloth only shows what is under it if the avatar has a body under its clothes
   (VRoid Studio's "delete hidden body" export option removes it).
 
@@ -78,6 +79,8 @@ Also useful:
   depth buffer is used to hide it behind scenery. The mod measures this itself and switches the
   scenery check off when the game's depth buffer would hide the whole avatar. 0 pixels means the
   avatar is drawn somewhere off screen: please send status.json.
+* Stutter / lag spikes -> status.json "slowest_steps" lists the mod's slowest steps of the last
+  ~10 seconds (anything over 2 ms). Please send it along with the problem.
 * "Plugin: NOT LOADED"      -> VRoidAvatar.dll must be in <game>\reframework\plugins\ and REFramework installed.
 * Avatar not visible, hunter still visible -> check the status for an error; make sure the game is in DX12 mode.
 * Avatar looks inside-out   -> Troubleshooting > "Flip triangle winding".

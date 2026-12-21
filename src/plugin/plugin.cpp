@@ -14,6 +14,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -31,7 +32,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.0";
+constexpr const char* kVersion = "1.4.1";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -270,6 +271,8 @@ struct State {
     bool hidden_applied{false};
     bool key_down{false};
     std::vector<Mat4> palette;
+    int timing_frames{0};
+    std::string slowest_steps{"measuring"};
 
     // shared with the render thread
     std::mutex mtx;
@@ -309,6 +312,40 @@ struct State {
 };
 
 State* g{nullptr};
+
+// ---- step timing: the slowest steps of the last ~10 s go into status.json ("slowest_steps") ----
+double now_ms() {
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+std::mutex g_time_mtx;
+std::map<std::string, double> g_step_max;
+void note_time(const char* name, double ms) {
+    std::lock_guard lk{g_time_mtx};
+    double& m = g_step_max[name];
+    m = std::max(m, ms);
+}
+struct Timed {
+    const char* name;
+    double t0{now_ms()};
+    ~Timed() { note_time(name, now_ms() - t0); }
+};
+std::string take_slowest_steps() {
+    std::lock_guard lk{g_time_mtx};
+    std::vector<std::pair<double, std::string>> v;
+    for (const auto& [n, ms] : g_step_max) v.push_back({ms, n});
+    g_step_max.clear();
+    std::sort(v.rbegin(), v.rend());
+    std::string out;
+    for (size_t i = 0; i < v.size() && i < 4; ++i) {
+        if (v[i].first < 2.0) break;
+        if (!out.empty()) out += ", ";
+        out += v[i].second + " " + std::to_string((int)std::lround(v[i].first)) + " ms";
+    }
+    return out.empty() ? "nothing over 2 ms" : out;
+}
 
 // ----------------------------------------------------------------------------------------------
 // Settings & status files
@@ -411,6 +448,7 @@ void write_status() {
     s["scale"] = g->rt_ok ? g->retargeter.last_scale() : 0.0f;
     s["depth"] = g->depth.status();
     s["camera"] = g->cam_debug;
+    s["slowest_steps"] = g->slowest_steps;
     s["wetness"] = std::to_string((int)std::lround(g->wetness * 10.0f) * 10) + "% (" + g->wet.source() + ")";
     {
         const auto& sun = g->sun.get();
@@ -643,15 +681,26 @@ void on_begin_rendering() {
             st.key_down = down;
         }
 
-        update_avatar_loading();
+        if (++st.timing_frames >= 600) {
+            st.timing_frames = 0;
+            st.slowest_steps = take_slowest_steps();
+        }
+        {
+            Timed t{"avatar file"};
+            update_avatar_loading();
+        }
 
         if (++st.status_poll >= 30) {
             st.status_poll = 0;
+            Timed t{"status.json"};
             write_status();
         }
 
         const bool gpu_ready = st.avatar.model && st.gpu_ready_id.load() == st.avatar.id;
-        st.hunter_present = st.hunter.refresh();
+        {
+            Timed t{"hunter search"};
+            st.hunter_present = st.hunter.refresh();
+        }
 
         // one line describing what the mod is doing / waiting for (menu + log)
         auto set_stage = [&](const std::string& text) {
@@ -729,7 +778,12 @@ void on_begin_rendering() {
         }
 
         SourcePose pose;
-        if (!st.hunter.read_pose(pose)) {
+        bool pose_ok;
+        {
+            Timed t{"hunter pose"};
+            pose_ok = st.hunter.read_pose(pose);
+        }
+        if (!pose_ok) {
             restore_hunter();
             push_frame(FrameData{});
             return;
@@ -751,7 +805,10 @@ void on_begin_rendering() {
             rs.dt = st.last_tick.QuadPart ? (float)((double)(now.QuadPart - st.last_tick.QuadPart) / (double)freq.QuadPart) : 1.0f / 60.0f;
             st.last_tick = now;
         }
-        st.retargeter.update(pose, rs, st.palette);
+        {
+            Timed t{"retarget + physics"};
+            st.retargeter.update(pose, rs, st.palette);
+        }
 
         const CameraSnapshot cam = read_camera();
         if (!cam.valid) {
@@ -839,13 +896,17 @@ void on_begin_rendering() {
             }
         }
 
-        if (st.settings.occlusion || st.settings.ui_over_avatar) st.depth.update(st.bb_w.load(), st.bb_h.load());
+        if (st.settings.occlusion || st.settings.ui_over_avatar) {
+            Timed t{"depth search"};
+            st.depth.update(st.bb_w.load(), st.bb_h.load());
+        }
         if (st.settings.ui_over_avatar) {
             ID3D12Resource* rejected = nullptr;
             {
                 std::lock_guard lk{st.mtx};
                 rejected = st.ui_rejected;
             }
+            Timed t{"UI image search"};
             st.scene_out.update(st.depth.layer(), st.bb_w.load(), st.bb_h.load(), rejected);
         }
 
@@ -877,6 +938,7 @@ void on_begin_rendering() {
             st.hider.set_keep_patterns(st.settings.keep_visible);
             st.hider.set_hide_shadows(st.settings.hide_hunter_shadow);
             st.hider.set_show_weapons(st.settings.show_weapons);
+            Timed t{"hide hunter"};
             st.hider.apply(st.hunter.game_object(), pose.root_pos);
             st.hidden_applied = true;
         } else {
@@ -984,7 +1046,8 @@ void on_begin_rendering() {
             if (st.settings.wetness_mode == "manual") {
                 target = st.settings.wetness_manual;
             } else if (st.settings.wetness_mode != "off") {
-                st.wet.update(st.hider.meshes());
+                Timed t{"wetness"};
+                st.wet.update(st.hunter.player(), st.hider.meshes());
                 target = st.wet.value();
             }
             // soaking is quick, drying slow
@@ -1000,6 +1063,7 @@ void on_begin_rendering() {
             Vec3 dir = normalize(Vec3{0, 1, 0} * 0.8f + back * 0.55f - right * 0.3f);
             Vec3 color{1, 1, 1};
             if (st.settings.game_lighting) {
+                Timed t{"sun"};
                 st.sun.update();
                 const auto& sun = st.sun.get();
                 if (sun.valid) {
@@ -1091,8 +1155,12 @@ void on_present() {
         st.gpu_uploaded_id = upload_id;
     }
 
-    st.renderer.measure_frame(); // before the avatar is drawn into the frame
+    {
+        Timed t{"brightness check (render thread)"};
+        st.renderer.measure_frame(); // before the avatar is drawn into the frame
+    }
     if (have_frame) {
+        Timed t{"drawing (render thread)"};
         st.renderer.render(frame);
         st.bb_w = st.renderer.backbuffer_width();
         st.bb_h = st.renderer.backbuffer_height();
