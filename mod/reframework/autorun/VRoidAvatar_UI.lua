@@ -13,12 +13,11 @@ local frame = 0
 local defaults = {
     enabled = true, avatar = "", scale = 1.0, height_offset = 0.0, brightness = 1.0, ambient = 0.25,
     shade_strength = 1.0, occlusion = true, hide_hunter = true, hide_hunter_shadow = false, fingers = true,
-    show_weapons = true, ui_over_avatar = true,
+    show_weapons = true, hand_ik = true, ui_over_avatar = true,
     match_rest_pose = true, flip_winding = false, latency_frames = 0, depth_bias = 0.0005, reload = 0,
     toggle_key = "F7",
     game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
     physics = true, physics_inertia = 0.5, physics_gravity = 1.0, physics_stiffness = 1.0,
-    wetness_mode = "auto", wetness_manual = 0.0,
 }
 for k, v in pairs(defaults) do
     if settings[k] == nil then settings[k] = v end
@@ -114,7 +113,7 @@ re.on_draw_ui(function()
         imgui.tree_pop()
     end
 
-    if imgui.tree_node("Materials & water") then
+    if imgui.tree_node("Materials") then
         local presets = status.surface_presets or {}
         local names = {}
         for i, p in ipairs(presets) do names[i] = p.name end
@@ -122,20 +121,6 @@ re.on_draw_ui(function()
         if type(settings.materials) ~= "table" then settings.materials = {} end
         local mine = settings.materials[file]
         if type(mine) ~= "table" then mine = {} end
-
-        -- water
-        local modes = { "Follow the hunter", "Always dry", "Fixed (slider)" }
-        local mode_keys = { "auto", "off", "manual" }
-        local cur = 1
-        for i, k in ipairs(mode_keys) do if settings.wetness_mode == k then cur = i end end
-        local cm, mi = imgui.combo("Wetness", cur, modes)
-        if cm then settings.wetness_mode = mode_keys[mi]; save() end
-        if imgui.is_item_hovered() then
-            imgui.set_tooltip("Wet surfaces get darker and shinier, and thin cloth turns see-through.\n" ..
-                "'Follow the hunter' copies the hunter's own wetness from the game.")
-        end
-        if settings.wetness_mode == "manual" then slider("Wetness amount", "wetness_manual", 0.0, 1.0) end
-        if status.wetness then imgui.text("  Current wetness: " .. tostring(status.wetness)) end
 
         -- one preset per material of this avatar, saved for this avatar file
         local mats = status.materials or {}
@@ -181,6 +166,8 @@ re.on_draw_ui(function()
         checkbox("Hide the hunter's own model", "hide_hunter")
         checkbox("Also hide the hunter's shadow", "hide_hunter_shadow", "By default the hunter's shadow stays so the avatar has a shadow")
         checkbox("Show the hunter's weapon", "show_weapons", "Keeps the weapon (and other parts not worn on the body) visible so the avatar holds it")
+        checkbox("Hands follow the hunter's hands", "hand_ik",
+            "Bends the avatar's arms so its hands are where the hunter's hands are, so it holds the weapon.\nOff: the arms copy the hunter's arm angles only.")
         local meshes = status.hunter_meshes or {}
         if #meshes > 0 and imgui.tree_node("Hunter parts (" .. #meshes .. ")") then
             for _, m in ipairs(meshes) do

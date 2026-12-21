@@ -1,4 +1,4 @@
-// Surface presets the player assigns to the avatar's materials (saved per avatar), and how wet each one gets.
+// Surface presets the player assigns to the avatar's materials (saved per avatar).
 #pragma once
 #include <string>
 #include <vector>
@@ -10,13 +10,11 @@ struct SurfacePreset {
     const char* description;
     float toon;         // 1 = the avatar's own flat (toon) shading, 0 = shaded like the game's surfaces
     float roughness;    // 0 mirror .. 1 matte
-    float specular;     // highlight strength
+    float specular;     // highlight and reflection strength
     float metal;        // 1 = highlights and reflections take the surface colour, little diffuse light
     float sheen;        // soft rim light (fabric fuzz)
     float subsurface;   // light wrapping around (skin)
-    float wet_darken;   // how much darker the colour gets when soaked (0..1)
-    float wet_gloss;    // how much shinier it gets when wet (0..1)
-    float wet_clear;    // how see-through it gets when soaked (0..1, thin fabric)
+    float opacity;      // 1 = as the avatar made it; lower = see-through (glass), drawn blended
     bool unlit;         // no lighting at all
 };
 

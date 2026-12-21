@@ -416,6 +416,53 @@ void Retargeter::update(const SourcePose& pose, const RetargetSettings& settings
     };
 
     forward_kinematics(false);
+
+    // Arm IK: the avatar keeps its own arm lengths, so its hands would not be where the hunter holds the weapon.
+    // Bend elbow and shoulder (two-bone IK, keeping the arm's current bend plane) so the wrist reaches the hunter's
+    // wrist. The hands keep the hunter's hand rotation.
+    if (settings.hand_ik > 0.0f) {
+        auto node_of = [&](H b) {
+            for (size_t i = 0; i < n; ++i)
+                if (m_human_of_node[i] == (int)b) return (int)i;
+            return -1;
+        };
+        bool changed = false;
+        for (int side = 0; side < 2; ++side) {
+            const H bu = side ? H::RightUpperArm : H::LeftUpperArm;
+            const H bl = side ? H::RightLowerArm : H::LeftLowerArm;
+            const H bh = side ? H::RightHand : H::LeftHand;
+            const int nu = node_of(bu), nl = node_of(bl), nh = node_of(bh);
+            const int jh = m_map[(size_t)bh];
+            if (nu < 0 || nl < 0 || nh < 0 || jh < 0 || !have[(size_t)bu] || !have[(size_t)bl]) continue;
+            const Vec3 S = w_pos[nu], E = w_pos[nl], W = w_pos[nh];
+            const Vec3 T = W + (pose.pos[jh] - W) * std::clamp(settings.hand_ik, 0.0f, 1.0f);
+            const float a = length(E - S), b = length(W - E);
+            if (a < 1e-4f || b < 1e-4f) continue;
+            const float d = std::clamp(length(T - S), std::fabs(a - b) + 1e-3f, (a + b) * 0.999f);
+            // 1) elbow: set the interior angle for the target distance
+            const Vec3 u = S - E, v = W - E;
+            Vec3 axis = cross(u, v);
+            if (length(axis) < 1e-6f) axis = cross(u, w_rot[nl].rotate({0, 0, 1}));
+            if (length(axis) < 1e-6f) continue;
+            axis = normalize(axis);
+            const float cur = std::acos(std::clamp(dot(normalize(u), normalize(v)), -1.0f, 1.0f));
+            const float want = std::acos(std::clamp((a * a + b * b - d * d) / (2.0f * a * b), -1.0f, 1.0f));
+            const Quat q1 = Quat::axis_angle(axis, want - cur);
+            const Vec3 W1 = E + q1.rotate(v);
+            // 2) shoulder: swing the arm so the wrist points at the target
+            const Vec3 from = W1 - S, to = T - S;
+            if (length(from) < 1e-5f || length(to) < 1e-5f) continue;
+            const Quat q2 = from_to(normalize(from), normalize(to));
+            const Quat ru = normalize(q2 * w_rot[nu]);
+            const Quat rl = normalize(q2 * q1 * w_rot[nl]);
+            if (!std::isfinite(ru.w) || !std::isfinite(rl.w)) continue;
+            delta[(size_t)bu] = normalize(ru * m_rest_rot[nu].inverse());
+            delta[(size_t)bl] = normalize(rl * m_rest_rot[nl].inverse());
+            changed = true;
+        }
+        if (changed) forward_kinematics(false);
+    }
+
     if (physics) {
         collider_world = m_node_world;
         forward_kinematics(true);

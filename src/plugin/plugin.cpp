@@ -32,7 +32,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.4.1";
+constexpr const char* kVersion = "1.4.2";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -49,6 +49,7 @@ struct Settings {
     bool hide_hunter{true};
     bool hide_hunter_shadow{false};
     bool show_weapons{true};
+    bool hand_ik{true};
     bool ui_over_avatar{true};
     std::vector<std::string> keep_visible{"wp", "weapon", "insect", "bottle", "kinsect", "shell"};
     bool fingers{true};
@@ -69,9 +70,6 @@ struct Settings {
     float physics_stiffness{1.0f};
     // materials: avatar file -> { material name -> surface preset name }
     json materials = json::object();
-    // water: "auto" (follow the hunter), "off", "manual" (wetness_manual)
-    std::string wetness_mode{"auto"};
-    float wetness_manual{0.0f};
 
     void from_json(const json& j) {
         enabled = j.value("enabled", enabled);
@@ -85,6 +83,7 @@ struct Settings {
         hide_hunter = j.value("hide_hunter", hide_hunter);
         hide_hunter_shadow = j.value("hide_hunter_shadow", hide_hunter_shadow);
         show_weapons = j.value("show_weapons", show_weapons);
+        hand_ik = j.value("hand_ik", hand_ik);
         ui_over_avatar = j.value("ui_over_avatar", ui_over_avatar);
         if (j.contains("keep_visible") && j["keep_visible"].is_array()) {
             keep_visible.clear();
@@ -111,8 +110,6 @@ struct Settings {
         physics_gravity = std::clamp(j.value("physics_gravity", physics_gravity), 0.0f, 5.0f);
         physics_stiffness = std::clamp(j.value("physics_stiffness", physics_stiffness), 0.0f, 5.0f);
         if (j.contains("materials")) materials = j["materials"].is_object() ? j["materials"] : json::object(); // Lua writes {} as []
-        wetness_mode = j.value("wetness_mode", wetness_mode);
-        wetness_manual = std::clamp(j.value("wetness_manual", wetness_manual), 0.0f, 1.0f);
     }
 
     json to_json() const {
@@ -127,6 +124,7 @@ struct Settings {
                     {"hide_hunter", hide_hunter},
                     {"hide_hunter_shadow", hide_hunter_shadow},
                     {"show_weapons", show_weapons},
+                    {"hand_ik", hand_ik},
                     {"ui_over_avatar", ui_over_avatar},
                     {"keep_visible", keep_visible},
                     {"fingers", fingers},
@@ -143,9 +141,7 @@ struct Settings {
                     {"physics_inertia", physics_inertia},
                     {"physics_gravity", physics_gravity},
                     {"physics_stiffness", physics_stiffness},
-                    {"materials", materials},
-                    {"wetness_mode", wetness_mode},
-                    {"wetness_manual", wetness_manual}};
+                    {"materials", materials}};
     }
 };
 
@@ -257,13 +253,12 @@ struct State {
     bool hunter_present{false};
 
     MeshHider hider;
-    HunterWetness wet;
-    float wetness{0.0f};             // smoothed, what the avatar shows
     std::vector<SurfacePreset> surfaces; // per avatar material
     std::vector<std::string> surface_names;
     std::vector<std::string> surface_auto;
     int surfaces_age{1000};
     SceneDepthFinder depth;
+    UiCaptureMapper ui_map;
     GameSun sun;
     Vec3 sun_dir_smoothed{0, 0, 0};
     Vec3 sun_color_smoothed{1, 1, 1};
@@ -449,7 +444,6 @@ void write_status() {
     s["depth"] = g->depth.status();
     s["camera"] = g->cam_debug;
     s["slowest_steps"] = g->slowest_steps;
-    s["wetness"] = std::to_string((int)std::lround(g->wetness * 10.0f) * 10) + "% (" + g->wet.source() + ")";
     {
         const auto& sun = g->sun.get();
         s["sun"] = json{{"found", sun.valid},
@@ -464,7 +458,7 @@ void write_status() {
         std::lock_guard lk{g->mtx};
         s["renderer"] = g->renderer_status;
         s["avatar_check"] = g->check_status;
-        s["ui_layering"] = g->ui_status + " [" + g->scene_out.status() + "]";
+        s["ui_layering"] = g->ui_status + " [" + g->ui_map.status() + "] [" + g->scene_out.status() + "]";
         {
             json mats = json::array();
             if (g->avatar.model) {
@@ -794,6 +788,7 @@ void on_begin_rendering() {
         rs.height_offset = st.settings.height_offset;
         rs.match_rest_pose = st.settings.match_rest_pose;
         rs.retarget_fingers = st.settings.fingers;
+        rs.hand_ik = st.settings.hand_ik ? 1.0f : 0.0f;
         rs.physics = st.settings.physics;
         rs.physics_inertia = st.settings.physics_inertia;
         rs.physics_gravity = st.settings.physics_gravity;
@@ -908,6 +903,7 @@ void on_begin_rendering() {
             }
             Timed t{"UI image search"};
             st.scene_out.update(st.depth.layer(), st.bb_w.load(), st.bb_h.load(), rejected);
+            st.ui_map.update(st.bb_w.load(), st.bb_h.load());
         }
 
         // Loading screens and fades: the game can wait on the hunter's meshes while its picture is black. Keep
@@ -1040,21 +1036,6 @@ void on_begin_rendering() {
             st.surface_auto = std::move(autos);
         }
         fd.surfaces = st.surfaces;
-        // water: follow the hunter's own wetness (read from the game's materials on the hunter)
-        {
-            float target = 0.0f;
-            if (st.settings.wetness_mode == "manual") {
-                target = st.settings.wetness_manual;
-            } else if (st.settings.wetness_mode != "off") {
-                Timed t{"wetness"};
-                st.wet.update(st.hunter.player(), st.hider.meshes());
-                target = st.wet.value();
-            }
-            // soaking is quick, drying slow
-            const float rate = target > st.wetness ? 0.08f : 0.01f;
-            st.wetness += (target - st.wetness) * rate;
-            fd.wetness = st.wetness;
-        }
         {
             // default: light from above, slightly behind and to the left of the camera
             const Mat4 inv_view = cam_view.inverse();
@@ -1064,7 +1045,7 @@ void on_begin_rendering() {
             Vec3 color{1, 1, 1};
             if (st.settings.game_lighting) {
                 Timed t{"sun"};
-                st.sun.update();
+                st.sun.update(st.hunter.skeleton_id());
                 const auto& sun = st.sun.get();
                 if (sun.valid) {
                     dir = sun.to_light;
@@ -1155,6 +1136,7 @@ void on_present() {
         st.gpu_uploaded_id = upload_id;
     }
 
+    st.renderer.begin_present(frame.ui_mask);
     {
         Timed t{"brightness check (render thread)"};
         st.renderer.measure_frame(); // before the avatar is drawn into the frame

@@ -45,23 +45,21 @@ F7           show / hide the avatar (hunter comes back when hidden)
 Insert       opens the REFramework menu -> "Script Generated UI" -> "VRoid Avatar":
              pick between several avatars, change size, lighting, physics, etc.
 
-MATERIALS & WATER (menu "Materials & water")
+MATERIALS (menu "Materials")
   Every part of the avatar gets a surface type, guessed from its material name (VRoid names
   end in _SKIN, _HAIR, _CLOTH ...). Change any of them; the choice is saved for that avatar file.
     VRoid toon   the avatar's own anime look (faces, eyes)
-    Skin         soft light that glows through thin edges; glistens when wet
-    Cloth        matte fabric; darker when soaked
-    Thin cloth   shirts, stockings; turns partly see-through when soaked
+    Skin         soft light that glows through thin edges
+    Cloth        matte fabric
+    Thin cloth   shirts, stockings; light shines through
     Leather      boots, belts, gloves
     Metal        armour, buckles, jewellery; coloured reflections
-    Hair         highlights; darker and glossy when wet
+    Hair         highlights
     Glossy       plastic, latex, lacquer
-    Fur / wool   very soft; soaks up water
+    Fur / wool   very soft
+    Glass        see-through with bright reflections (visors, lenses, clear plastic)
     Unlit        no lighting (glowing parts)
-  Wetness "Follow the hunter" looks for a wetness value on your hunter (a field or material value
-  named "wet"); the line "Current wetness" says where it is read from, or that none was found.
-  "Fixed" lets you set it yourself.
-  Thin cloth only shows what is under it if the avatar has a body under its clothes
+  Glass only shows what is under it if the avatar has a body under its clothes
   (VRoid Studio's "delete hidden body" export option removes it).
 
 
@@ -87,14 +85,18 @@ Also useful:
 * Avatar is hidden by everything / never hidden by walls -> toggle "Hidden behind scenery".
 * HUD / name tags drawn behind the avatar -> "Game UI in front of the avatar" (Display) must be on;
   the menu line "UI in front" says whether it works. With HDR output it is not available.
-  If it says "nothing usable found", please send status.json: it lists every place the mod looked.
-  Since v1.4.0 the avatar never flickers when the image is wrong (the screen buffers are rejected).
+  Since v1.4.2 the mod copies the screen itself just before the game draws its HUD (the game keeps
+  no picture without the HUD). It reads "on, screen copy before the HUD" when that works. If it
+  says anything else, please send status.json ("ui_layering" lists what was found).
 * Black screen after loading into a quest -> since v1.3.1 the mod waits until the game's picture
   is back (menu line "Game picture"); the hunter is shown and the avatar not drawn until then.
 * Tight clothes flickering against the skin -> fixed in v1.3.1 (the avatar is drawn relative to
   the camera, and the scenery check compares real distances). If parts still vanish near walls,
   try "Hidden behind scenery" off to see whether the scenery check is the cause.
 * Weapon hidden together with the hunter -> Hunter > "Show the hunter's weapon".
+* Weapon not in the avatar's hands -> Hunter > "Hands follow the hunter's hands" (on by default)
+  bends the avatar's arms so its wrists reach the hunter's wrists, where the weapon is held.
+  With very short arms the hands get as close as they can.
 * Avatar the wrong size or floating after loading into a quest -> make sure Size is 1.0 and
   Height offset 0; the avatar follows the game's camera automatically since v1.3.0.
 * Avatar lags behind the camera by a frame -> Troubleshooting > "Frame delay".

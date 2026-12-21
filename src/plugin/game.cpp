@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "ui_capture.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -310,6 +311,12 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         if (!re::is_managed(mesh)) return;
         for (const auto& f : found)
             if (f.mesh == mesh) return;
+        // objects already looked at keep their decision (reading every joint name again is slow)
+        if (auto it = m_decided.find(mesh); it != m_decided.end()) {
+            found.push_back({mesh, it->second.second});
+            m_scan_names.emplace_back(it->second.first, it->second.second);
+            return;
+        }
         const std::string name = re::read_string(re::call(go, "get_Name").ptr());
         const std::string lname = lower(name);
         bool keep = false;
@@ -339,6 +346,7 @@ void MeshHider::scan(void* game_object, const Vec3& player_pos, bool include_sce
         }
         found.push_back({mesh, !keep});
         m_scan_names.emplace_back(name, !keep);
+        m_decided[mesh] = {name, !keep};
     };
 
     // 1) the player's own hierarchy
@@ -452,12 +460,14 @@ void MeshHider::apply(void* go, const Vec3& player_pos) {
     // Rescan the player's own objects every 5 s (equipment changes); the whole scene only once a minute.
     if (go != m_scanned_for || ++m_frames_since_scan > 300) {
         const bool new_player = go != m_scanned_for;
-        if (new_player) restore();
+        if (new_player) {
+            restore();
+            m_decided.clear();
+        }
         m_scanned_for = go;
         m_frames_since_scan = 0;
-        const bool scene = new_player || ++m_frames_since_scene_scan >= 12;
-        if (scene) m_frames_since_scene_scan = 0;
-        scan(go, player_pos, scene);
+        // the scene-wide search is slow (every mesh in the scene): only when the player appears (during loads)
+        scan(go, player_pos, new_player);
         reapply = true;
     } else if (!m_entries.empty()) {
         // Check one hidden mesh per frame; if the game showed it again, hide everything again (and from now on
@@ -641,7 +651,7 @@ ID3D12Resource* as_color_resource(uintptr_t candidate, uint32_t bw, uint32_t bh)
 
 // via.render.TargetState -> first render target view -> texture -> native resource. The layouts differ between
 // engine versions, so the pointers are searched (each step validated) instead of read at fixed offsets.
-ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh) {
+ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh, uintptr_t* rtv_out = nullptr) {
     if (ts == nullptr || !re::readable(ts, 0x40)) return nullptr;
     auto from_texture = [&](uintptr_t tex) -> ID3D12Resource* {
         if (!re::readable((void*)tex, 0x40)) return nullptr;
@@ -669,7 +679,10 @@ ID3D12Resource* resolve_target_state(void* ts, uint32_t bw, uint32_t bh) {
         for (int off = 0x08; off <= 0x100; off += 8) {
             uintptr_t tex = 0;
             if (!re::safe_read(rtv + off, tex) || tex == 0) continue;
-            if (auto r = from_texture(tex)) return r;
+            if (auto r = from_texture(tex)) {
+                if (rtv_out) *rtv_out = rtv;
+                return r;
+            }
         }
     }
     return nullptr;
@@ -990,174 +1003,61 @@ void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Reso
 }
 
 // ------------------------------------------------------------------------------------------------
-// Wetness
+// Screen buffer <-> render target view handle (for the HUD capture)
 // ------------------------------------------------------------------------------------------------
-namespace {
-// a float result may come back as float or as double depending on the REFramework version
-bool result_float(const re::InvokeResult& r, float& out) {
-    if (!r.ok) return false;
-    float f = 0;
-    double d = 0;
-    std::memcpy(&f, r.bytes, 4);
-    std::memcpy(&d, r.bytes, 8);
-    const bool f_ok = std::isfinite(f) && f >= -1.0f && f <= 100.0f;
-    const bool d_ok = std::isfinite(d) && d >= -1.0 && d <= 100.0;
-    if (f_ok && (f != 0.0f || !d_ok || d == 0.0)) {
-        out = f;
-        return true;
+void UiCaptureMapper::update(uint32_t bw, uint32_t bh) {
+    if (--m_cooldown > 0) return;
+    const int mapped = uicap::mapped_count();
+    m_cooldown = mapped >= 2 ? 300 : 20;
+    if (m_layers.empty() || ++m_age > 30) {
+        m_age = 0;
+        m_layers.clear();
+        if (void* root = find_root_layer()) {
+            int budget = 4096;
+            collect_layers(root, "via.render.layer.Output", 0, m_layers, budget);
+        }
     }
-    if (d_ok) {
-        out = (float)d;
-        return true;
+    const auto seen = uicap::recent_handles();
+    if (seen.empty()) {
+        m_status = "no render target binds seen yet";
+        return;
     }
-    return false;
-}
-
-std::string lower_copy(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-} // namespace
-
-namespace {
-bool wet_name(const std::string& n) {
-    const std::string l = lower_copy(n);
-    return l.find("wet") != std::string::npos && l.find("color") == std::string::npos && l.find("tex") == std::string::npos;
-}
-bool numeric_type(const std::string& t) { return t == "System.Single" || t == "System.Boolean" || t == "System.Int32" || t == "System.Double"; }
-
-float field_value(const re::FieldInfo& f, void* obj, bool& ok) {
-    ok = false;
-    void* d = re::field_data(f, obj);
-    if (d == nullptr || !re::readable(d, 8)) return 0.0f;
-    ok = true;
-    if (f.type_name == "System.Single") return *(const float*)d;
-    if (f.type_name == "System.Double") return (float)*(const double*)d;
-    if (f.type_name == "System.Boolean") return *(const uint8_t*)d ? 1.0f : 0.0f;
-    return (float)*(const int32_t*)d;
-}
-} // namespace
-
-void HunterWetness::update(void* player, const std::vector<void*>& meshes) {
-    // 1) a field on the player (snow.player.PlayerBase and its parents), or on an object it holds, named "*wet*"
-    if (player != m_player) {
-        m_player = player;
-        m_have_field = false;
-        if (player && re::is_managed(player)) {
-            const auto fields = re::instance_fields(player);
-            for (const auto& f : fields) {
-                if (wet_name(f.name) && numeric_type(f.type_name)) {
-                    m_field = f;
-                    m_field_owner = player;
-                    m_have_field = true;
+    int found = 0;
+    for (void* l : m_layers) {
+        if (!re::is_managed(l)) continue;
+        for (const char* prop : {"OutputTarget", "PresentState"}) {
+            void* ts = nullptr;
+            if (!re::get_reflection_property(l, prop, &ts, sizeof(ts)) || ts == nullptr) continue;
+            uintptr_t rtv = 0;
+            ID3D12Resource* r = resolve_target_state(ts, bw, bh, &rtv);
+            if (r == nullptr || rtv == 0) continue;
+            // the game's render target view object holds the D3D12 descriptor handle (directly or one pointer away)
+            auto match = [&](uintptr_t v) { return v != 0 && std::find(seen.begin(), seen.end(), (uint64_t)v) != seen.end(); };
+            bool ok = false;
+            for (int off = 0; off <= 0x100 && !ok; off += 8) {
+                uintptr_t v = 0;
+                if (!re::safe_read(rtv + off, v)) continue;
+                if (match(v)) {
+                    uicap::map_handle(v, r);
+                    ok = true;
                     break;
                 }
-            }
-            // one level down: objects whose field or type name says "wet"
-            for (const auto& f : fields) {
-                if (m_have_field) break;
-                if (!(wet_name(f.name) || wet_name(f.type_name)) || numeric_type(f.type_name)) continue;
-                void* d = re::field_data(f, player);
-                void* obj = nullptr;
-                if (d == nullptr || !re::safe_read((uintptr_t)d, obj) || !re::is_managed(obj)) continue;
-                for (const auto& g2 : re::instance_fields(obj)) {
-                    if (numeric_type(g2.type_name) && (wet_name(g2.name) || lower_copy(g2.name).find("rate") != std::string::npos ||
-                                                       lower_copy(g2.name).find("value") != std::string::npos)) {
-                        m_field = g2;
-                        m_field.name = f.name + "." + g2.name;
-                        m_field_owner = obj;
-                        m_have_field = true;
-                        break;
+                if (v && re::readable((void*)v, 0x40)) {
+                    for (int o2 = 0; o2 < 0x40; o2 += 8) {
+                        uintptr_t v2 = 0;
+                        if (re::safe_read(v + o2, v2) && match(v2)) {
+                            uicap::map_handle(v2, r);
+                            ok = true;
+                            break;
+                        }
                     }
                 }
             }
-            re::log_info("Wetness: %s on the player (%zu fields looked at)", m_have_field ? m_field.name.c_str() : "no wet field",
-                         fields.size());
+            found += ok ? 1 : 0;
         }
     }
-
-    // new meshes: queue them (each mesh pointer is looked through once)
-    for (void* mesh : meshes) {
-        if (std::find(m_known.begin(), m_known.end(), mesh) != m_known.end()) continue;
-        m_known.push_back(mesh);
-        if (!re::is_managed(mesh)) continue;
-        const auto rn = re::call(mesh, "get_MaterialNum");
-        if (!rn.ok) continue;
-        uint32_t mats = 0;
-        std::memcpy(&mats, rn.bytes, 4);
-        if (mats > 0 && mats < 64) m_pending.push_back({mesh, mats, 0, 0, 0});
-    }
-    if (m_known.size() > 256) m_known.erase(m_known.begin(), m_known.begin() + 128);
-
-    // look through at most 16 variable names per frame
-    int budget = 16;
-    while (budget > 0 && !m_pending.empty()) {
-        auto& p = m_pending.front();
-        if (!re::is_managed(p.mesh) || p.material >= p.materials) {
-            m_pending.erase(m_pending.begin());
-            continue;
-        }
-        if (p.vars == 0) {
-            void* a1[] = {(void*)(uintptr_t)p.material};
-            const auto rv = re::call_args(p.mesh, "getMaterialVariableNum", a1, 1);
-            uint32_t n = 0;
-            if (rv.ok) std::memcpy(&n, rv.bytes, 4);
-            if (n == 0 || n > 512) {
-                ++p.material;
-                continue;
-            }
-            p.vars = n;
-            p.var = 0;
-            --budget;
-        }
-        void* a2[] = {(void*)(uintptr_t)p.material, (void*)(uintptr_t)p.var};
-        const std::string name = re::read_string(re::call_args(p.mesh, "getMaterialVariableName", a2, 2).ptr());
-        --budget;
-        const std::string ln = lower_copy(name);
-        bool next_material = false;
-        if (ln.find("wet") != std::string::npos && ln.find("color") == std::string::npos && ln.find("map") == std::string::npos &&
-            ln.find("tex") == std::string::npos) {
-            m_vars.push_back({p.mesh, p.material, p.var, name});
-            re::log_info("Wetness: hunter material value '%s'", name.c_str());
-            next_material = true; // one per material is enough
-        }
-        if (next_material || ++p.var >= p.vars) {
-            ++p.material;
-            p.vars = 0;
-        }
-    }
-    m_vars.erase(std::remove_if(m_vars.begin(), m_vars.end(), [](const Var& v) { return !re::is_managed(v.mesh); }), m_vars.end());
-
-    if (--m_cooldown > 0) return;
-    m_cooldown = 10;
-    float best = 0.0f;
-    bool any = false;
-    if (m_have_field && re::is_managed(m_field_owner)) {
-        bool ok = false;
-        float v = field_value(m_field, m_field_owner, ok);
-        if (ok && std::isfinite(v)) {
-            if (v > 1.0f && v <= 100.0f) v /= 100.0f; // percent
-            m_value = std::clamp(v, 0.0f, 1.0f);
-            m_source = "from the player's '" + m_field.name + "'";
-            return;
-        }
-    }
-    for (const auto& v : m_vars) {
-        void* a2[] = {(void*)(uintptr_t)v.material, (void*)(uintptr_t)v.index};
-        float f = 0;
-        if (result_float(re::call_args(v.mesh, "getMaterialFloat", a2, 2), f)) {
-            best = std::max(best, f);
-            any = true;
-        }
-    }
-    if (!m_vars.empty()) {
-        m_source = any ? "from the hunter's '" + m_vars[0].name + "'" : "the hunter's wetness value could not be read";
-    } else if (!m_pending.empty()) {
-        m_source = "looking through the hunter's materials";
-    } else {
-        m_source = meshes.empty() ? "hunter's meshes not found yet" : "the hunter's materials have no wetness value";
-    }
-    m_value = std::clamp(best, 0.0f, 1.0f);
+    m_status = std::to_string(m_layers.size()) + " output layer(s), " + std::to_string(found) + " screen target(s) matched now; " +
+               uicap::status();
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1189,29 +1089,42 @@ float luminance(const Vec3& c) { return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.
 
 } // namespace
 
-void GameSun::update() {
+void GameSun::update(uint64_t area) {
+    bool lost = false;
+    for (void* l : m_lights)
+        if (!re::is_managed(l)) lost = true;
+    if (area != m_area || ((m_lights.empty() || lost) && m_search_cooldown-- <= 0)) {
+        m_area = area;
+        m_search_cooldown = 1800;
+        search();
+        m_cooldown = 0;
+    }
     if (m_cooldown-- > 0) return;
-    m_cooldown = 240; // a scene-wide search: keep it rare
+    m_cooldown = 30;
+    evaluate();
+}
 
-    SunSnapshot best;
+void GameSun::search() {
+    m_lights.clear();
     static REFrameworkMethodHandle get_current_scene = nullptr;
     if (get_current_scene == nullptr) get_current_scene = re::find_method("via.SceneManager", "get_CurrentScene");
     void* sm = re::native_singleton("via.SceneManager");
     void* type = re::system_type("via.render.DirectionalLight");
-    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) {
-        m_sun = best;
-        return;
-    }
+    if (sm == nullptr || get_current_scene == nullptr || type == nullptr) return;
     void* scene = re::invoke(get_current_scene, sm).ptr();
-    if (!re::is_managed(scene)) {
-        m_sun = best;
-        return;
-    }
+    if (!re::is_managed(scene)) return;
     void* lights = re::call(scene, "findComponents(System.Type)", type).ptr();
     const int n = std::min(re::array_count(lights), 64);
-    float best_score = -1.0f;
     for (int i = 0; i < n; ++i) {
         void* light = re::array_element(lights, i);
+        if (re::is_managed(light)) m_lights.push_back(light);
+    }
+}
+
+void GameSun::evaluate() {
+    SunSnapshot best;
+    float best_score = -1.0f;
+    for (void* light : m_lights) {
         if (!re::is_managed(light)) continue;
         const auto en = re::call(light, "get_Enabled");
         if (en.ok && !en.boolean()) continue;

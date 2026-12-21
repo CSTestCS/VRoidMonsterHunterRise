@@ -35,15 +35,13 @@ struct FrameData {
     Vec3 light_dir{0.3f, 0.8f, 0.5f}; // towards the light, world space
     bool flip_winding{false};
     float depth_bias{0.0005f};
-    // surface preset per avatar material (by material index; missing = the avatar's own toon look) and how wet the
-    // hunter is (0 dry .. 1 soaked)
+    // surface preset per avatar material (by material index; missing = the avatar's own toon look)
     std::vector<SurfacePreset> surfaces;
-    float wetness{0.0f};
     // scene depth comparison: our projection's z terms (z_ndc = -p10 + p14 / distance) and how far in front of the
     // avatar a surface must be to hide it
     float proj_p10{-1.0f};
     float proj_p14{-0.1f};
-    float occlusion_margin{0.15f};
+    float occlusion_margin{0.02f};
 
     // lighting from the game: the avatar is lit by the game's sun color and by light estimated from the game's own
     // frame around it (follows time of day, weather, caves, shade, fire...). Off: fixed toon lighting.
@@ -65,6 +63,10 @@ public:
     bool set_model(const VrmModel& model, std::string& error);
     void clear_model();
     bool has_model() const;
+
+    // Call on every present, before measure_frame() and render(): picks up this frame's copy of the screen from
+    // before the HUD (ui_capture.hpp), installing that hook on first use.
+    void begin_present(bool ui_capture);
 
     void render(const FrameData& frame);
     // Call on every present, before render(): samples the brightness of the middle of the game's frame.

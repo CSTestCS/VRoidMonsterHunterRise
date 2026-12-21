@@ -38,14 +38,17 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   before drawing the avatar, shrinks it to a 64-pixel-wide light map, and lights the avatar from the
   area around it on screen. This follows the game's exposure, time of day, weather, shade and local
   light such as fire.
-* **Materials & water**: each avatar material gets a surface preset (`src/core/materials.cpp`: toon, skin,
-  cloth, thin cloth, leather, metal, hair, glossy, fur, unlit), guessed from its name and changeable per
-  avatar in the menu. The presets add highlights, sheen and light wrap blended with the VRoid toon look.
-  Wetness is read from the hunter's own materials (any `via.render.Mesh` float variable named `*wet*`):
-  wet surfaces darken and get glossier, and soaked thin cloth is drawn see-through.
-* **UI**: the game's HUD is kept in front of the avatar by masking out pixels where the game's image
-  before the UI (or its UI layer) shows UI. Swap chain buffers are rejected, and the search also covers
-  the `via.render.layer.Overlay` layers.
+* **Materials**: each avatar material gets a surface preset (`src/core/materials.cpp`: toon, skin,
+  cloth, thin cloth, leather, metal, hair, glossy, fur, glass, unlit), guessed from its name and changeable
+  per avatar in the menu. The presets add highlights, sheen and light wrap blended with the VRoid toon look;
+  glass is drawn see-through with Fresnel reflections.
+* **UI**: MH Rise draws its HUD straight onto the swap chain buffer and keeps no picture without it.
+  `src/plugin/ui_capture.cpp` hooks `ID3D12GraphicsCommandList::OMSetRenderTargets` and, when the game
+  binds a screen buffer again later in a frame (the HUD pass), records a copy of the buffer into the
+  game's own command list. Render target view handles are matched to screen buffers through the game's
+  `via.render.layer.Output` targets. The avatar is masked where the finished frame differs from that copy.
+  Images the game keeps (`via.render.layer.Overlay` layers) are the fallback.
+* **Hands**: two-bone arm IK puts the avatar's wrists on the hunter's wrists so weapons stay in hand.
 * **Physics**: VRM spring bones (VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`) are
   simulated with the avatar's own sphere and capsule colliders, in world space. A setting controls
   how much the hunter's travel through the world swings them.

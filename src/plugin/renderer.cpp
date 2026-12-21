@@ -1,5 +1,7 @@
 #include "renderer.hpp"
 
+#include <string_view>
+
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -12,6 +14,7 @@
 #include <mutex>
 
 #include "re_api.hpp"
+#include "ui_capture.hpp"
 
 namespace vam {
 namespace {
@@ -47,8 +50,8 @@ cbuffer Material : register(b1) {
     float4 m_emissive_shift; // rgb emissive, w: shading shift
     float4 m_params;         // x: alpha mode (0 opaque, 1 mask, 2 blend), y: cutoff, z: unlit
     float4 m_surf0;          // surface preset: x toon amount, y roughness, z specular, w metal
-    float4 m_surf1;          // x sheen, y subsurface, z wet darkening, w wet gloss (both already times the wetness)
-    float4 m_surf2;          // x wet see-through (times the wetness)
+    float4 m_surf1;          // x sheen, y subsurface
+    float4 m_surf2;          // x opacity (1 = as made; lower = see-through, drawn blended), y 1 = glass
 };
 
 // Bone matrices: a 4096x1 RGBA32F texture, 4 texels (matrix columns) per bone. A texture is used instead of
@@ -228,12 +231,7 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     } else if (m_params.x < 0.5) {
         base.a = 1.0;
     }
-    // water: soaked surfaces get darker (and a little more saturated), thin fabric lets what is under it through
-    float wet_dark = m_surf1.z;
-    float wet_gloss = m_surf1.w;
-    float3 soaked = base.rgb * base.rgb / max(luminance(base.rgb), 0.02) * 0.9;
-    base.rgb = lerp(base.rgb, min(soaked, base.rgb), wet_dark * 0.5) * (1.0 - wet_dark * 0.6);
-    base.a *= 1.0 - m_surf2.x;
+    base.a *= m_surf2.x;
 
     float3 color;
     if (m_params.z > 0.5) {
@@ -274,8 +272,8 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
         float sheen = m_surf1.x * pow(1.0 - ndv, 4.0) * (0.4 + 0.6 * diff);
         game_col += sheen * lerp(base.rgb, float3(1, 1, 1), 0.4) * (key + amb);
 
-        float rough = saturate(m_surf0.y * (1.0 - 0.8 * wet_gloss));
-        float spec_amt = m_surf0.z + wet_gloss * 0.7;
+        float rough = saturate(m_surf0.y);
+        float spec_amt = m_surf0.z;
         float3 h = normalize(l + v);
         float pw = exp2(11.0 * (1.0 - rough) + 1.0);
         float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
@@ -283,8 +281,12 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
         float highlight = pow(saturate(dot(n, h)), pw) * (pw + 8.0) / 25.0 * saturate(ndl * 4.0);
         float3 specular = spec_col * spec_amt * (highlight * key * lerp(fres, 1.0, metal * 0.7 + 0.3) +
                                                 env * lerp(fres, 1.0, metal) * (1.0 - rough) * 0.8);
-        // the avatar's toon look keeps its flat shading but still shines when wet
-        color = lerp(game_col, toon_col, toon_amt) + specular * saturate(1.0 - toon_amt + wet_gloss);
+        color = lerp(game_col, toon_col, toon_amt) + specular * (1.0 - toon_amt);
+        if (m_surf2.y > 0.5) {
+            // glass: mostly what is behind it, tinted; reflections and edges more opaque
+            color = base.rgb * (key * 0.25 + amb) * 0.5 + specular;
+            base.a = saturate(lerp(base.a, 1.0, fres * 0.85) + luminance(specular) * 0.5);
+        }
     }
     color += m_emissive_shift.rgb * g_emissive.Sample(g_samp, i.uv).rgb;
 
@@ -460,12 +462,20 @@ struct AvatarRenderer::Impl {
     bool mask_pso_failed{false};
 
     // UI layering: the game's image before its UI, and the verdict on it
-    uint32_t ui_slot{0};                 // 5-slot table: frame copy, pre-UI image, white, dummy depth, white
+    uint32_t ui_slot{0};                 // kFrames 5-slot tables: frame copy, pre-UI image, white, dummy depth, white
     ID3D12Resource* bound_ui_source{};
     ID3D12Resource* ui_rejected{};       // not AddRef'd: only compared
     std::vector<double> ui_samples;
     int ui_mode{0};
-    ID3D12Resource* ui_sc_checked{}; // last image compared with the swap chain buffers (not AddRef'd) // 0: difference to the game's image before the UI, 1: alpha of the game's UI layer
+    ID3D12Resource* ui_sc_checked{}; // last image compared with the swap chain buffers (not AddRef'd)
+    uintptr_t ui_family{0};          // what bound_ui_source is (the captures of the different buffers count as one)
+    // HUD capture (ui_capture.hpp): this frame's copy of the screen from before the HUD pass
+    ID3D12Resource* cur_capture{};
+    ID3D12Resource* cur_capture_bb{};
+    int cap_slot{0};
+    bool cap_failed{false};
+    int cap_binds{0};
+    uint32_t cap_check{0};
     std::string ui_status{"not measured yet"};
 
     // game light: copy of the game's frame and the small light map made from it
@@ -792,26 +802,35 @@ struct AvatarRenderer::Impl {
         return mask_pso;
     }
 
-    void write_ui_descriptors() {
+    // One 5-slot UI table per frame in flight: the image before the UI changes every frame when it is a capture.
+    void write_ui_table(int frame) {
         if (!srv_heap || !white || !dummy_depth || ui_slot == 0) return;
+        const int base = (int)ui_slot + frame * 5;
         const DXGI_FORMAT cf = scene_copy ? unorm_view_for(scene_copy->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
-        write_srv((int)ui_slot + 0, (scene_copy && cf != DXGI_FORMAT_UNKNOWN) ? scene_copy : white, cf);
+        write_srv(base + 0, (scene_copy && cf != DXGI_FORMAT_UNKNOWN) ? scene_copy : white, cf);
         const DXGI_FORMAT uf = bound_ui_source ? unorm_view_for(bound_ui_source->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
-        write_srv((int)ui_slot + 1, (bound_ui_source && uf != DXGI_FORMAT_UNKNOWN) ? bound_ui_source : white, uf);
-        write_srv((int)ui_slot + 2, white);
-        write_srv((int)ui_slot + 3, dummy_depth, DXGI_FORMAT_R32_FLOAT);
-        write_srv((int)ui_slot + 4, white);
+        write_srv(base + 1, (bound_ui_source && uf != DXGI_FORMAT_UNKNOWN) ? bound_ui_source : white, uf);
+        write_srv(base + 2, white);
+        write_srv(base + 3, dummy_depth, DXGI_FORMAT_R32_FLOAT);
+        write_srv(base + 4, white);
+    }
+    void write_ui_descriptors() {
+        for (int i = 0; i < kFrames; ++i) write_ui_table(i);
     }
 
-    void bind_ui_source(ID3D12Resource* src) {
-        if (src == bound_ui_source || !srv_heap) return;
-        wait_idle(); // descriptors may be in use by in-flight frames
-        if (bound_ui_source) bound_ui_source->Release();
-        bound_ui_source = src;
-        if (bound_ui_source) bound_ui_source->AddRef();
-        ui_samples.clear();
-        ui_mode = 0;
-        write_ui_descriptors();
+    // `family` names the source across frames (the captures of the different screen buffers are one family), so
+    // the UI statistics carry on. The descriptors are written per frame (write_ui_table), after its fence wait.
+    void bind_ui_source(ID3D12Resource* src, uintptr_t family) {
+        if (src != bound_ui_source) {
+            if (bound_ui_source) bound_ui_source->Release();
+            bound_ui_source = src;
+            if (bound_ui_source) bound_ui_source->AddRef();
+        }
+        if (family != ui_family) {
+            ui_family = family;
+            ui_samples.clear();
+            ui_mode = 0;
+        }
     }
 
     void evaluate_ui(uint64_t ui_pixels) {
@@ -823,7 +842,18 @@ struct AvatarRenderer::Impl {
         for (double v : ui_samples) avg += v;
         avg /= (double)ui_samples.size();
         char buf[200];
-        if (ui_samples.size() >= 4 && avg > 0.45 && ui_mode == 0) {
+        if (ui_family == 1 && ui_samples.size() >= 4 && avg > 0.45) {
+            // the copy at this pass is not the picture before the HUD: try the next pass, then give up
+            ui_samples.clear();
+            if (++cap_slot >= uicap::kSlots) {
+                cap_failed = true;
+                std::snprintf(buf, sizeof buf, "off: the screen copies did not match the finished picture (%.0f%% differed)", avg * 100.0);
+            } else {
+                std::snprintf(buf, sizeof buf, "trying the screen copy at the next pass");
+            }
+        } else if (ui_family == 1) {
+            std::snprintf(buf, sizeof buf, "on, screen copy before the HUD (pass %d, %.0f%% of the screen is UI)", cap_slot + 2, frac * 100.0);
+        } else if (ui_samples.size() >= 4 && avg > 0.45 && ui_mode == 0) {
             // most of the screen "differs": maybe this is the UI layer itself (transparent where there is no UI)
             ui_mode = 1;
             ui_samples.clear();
@@ -1361,6 +1391,9 @@ void AvatarRenderer::on_device_reset() {
     m->wait_idle();
     m->release_swapchain_objects();
     m->ui_sc_checked = nullptr;
+    uicap::reset();
+    m->cap_slot = 0;
+    m->cap_failed = false;
 }
 
 void AvatarRenderer::clear_model() {
@@ -1443,7 +1476,7 @@ bool AvatarRenderer::set_model(const VrmModel& model, std::string& error) {
     const size_t tables = m->materials.size() + 1;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = (UINT)(tables * 5 + 10 + kFrames);
+    hd.NumDescriptors = (UINT)(tables * 5 + 10 + kFrames + kFrames * 5);
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(m->device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&m->srv_heap))) {
         error = "descriptor heap creation failed";
@@ -1465,7 +1498,7 @@ bool AvatarRenderer::set_model(const VrmModel& model, std::string& error) {
         m->write_srv(slot + 3, m->dummy_depth, DXGI_FORMAT_R32_FLOAT);
     }
     m->env_pass_slot = (uint32_t)(tables * 5);
-    m->ui_slot = (uint32_t)(tables * 5 + 5);
+    m->ui_slot = (uint32_t)(tables * 5 + 10 + kFrames); // kFrames tables of 5, after the bone slots
     m->bone_slot_base = (uint32_t)(tables * 5 + 10);
     m->write_env_descriptors();
     for (int i = 0; i < kFrames; ++i) m->write_srv((int)m->bone_slot_base + i, m->bone_tex[i]);
@@ -1485,6 +1518,29 @@ void AvatarRenderer::render(const FrameData& f) {
     if (FAILED(s.swapchain->GetBuffer(bb_index, __uuidof(ID3D12Resource), (void**)&bb)) || !bb) return;
     render_to(f, bb, D3D12_RESOURCE_STATE_PRESENT);
     bb->Release();
+}
+
+void AvatarRenderer::begin_present(bool ui_capture) {
+    auto& s = *m;
+    s.cur_capture = nullptr;
+    s.cur_capture_bb = nullptr;
+    if (!s.device_ok || !s.swapchain || !s.cmd) return;
+    if (ui_capture) {
+        uicap::install(s.cmd);
+        uicap::add_own_list(s.cmd);
+        if (s.lum_cmd) uicap::add_own_list(s.lum_cmd);
+    }
+    uicap::set_enabled(ui_capture && !s.cap_failed);
+    if (++s.cap_check % 120 == 1) {
+        DXGI_SWAP_CHAIN_DESC scd{};
+        if (SUCCEEDED(s.swapchain->GetDesc(&scd))) uicap::set_buffer_count((int)scd.BufferCount);
+    }
+    if (!ui_capture || s.cap_failed) return;
+    ID3D12Resource* bb = nullptr;
+    if (FAILED(s.swapchain->GetBuffer(s.swapchain->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb)) || !bb) return;
+    s.cur_capture = uicap::take_capture(s.device, bb, s.cap_slot, s.cap_binds);
+    s.cur_capture_bb = bb;
+    bb->Release(); // the swap chain keeps it alive; only compared
 }
 
 void AvatarRenderer::measure_frame() {
@@ -1626,15 +1682,24 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         }
     }
     // UI layering needs the game's image before the UI, a copy of the finished frame and the mask pipeline
-    bool ui_active = f.ui_mask && f.scene_output && f.scene_output != s.ui_rejected &&
-                     unorm_view_for(f.scene_output->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
+    // Prefer the mod's own copy of the screen from before the HUD pass (ui_capture), else an image the game keeps.
+    ID3D12Resource* capture =
+        (f.ui_mask && !s.cap_failed && s.cur_capture && s.cur_capture_bb == bb) ? s.cur_capture : nullptr;
+    ID3D12Resource* ui_src = capture ? capture : f.scene_output;
+    bool ui_active = f.ui_mask && ui_src && (capture || f.scene_output != s.ui_rejected) &&
+                     unorm_view_for(ui_src->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
                      unorm_view_for(s.bb_format) != DXGI_FORMAT_UNKNOWN && s.get_mask_pso() != nullptr;
     if (ui_active && !s.ensure_env_targets()) ui_active = false;
-    s.bind_ui_source(ui_active ? f.scene_output : nullptr);
+    s.bind_ui_source(ui_active ? ui_src : nullptr, !ui_active ? 0 : capture ? 1 : (uintptr_t)ui_src);
     if (!f.ui_mask) {
         s.ui_status = "off (setting)";
+    } else if (capture) {
+        if (s.ui_samples.empty() && s.ui_status.rfind("on, screen", 0) != 0 && s.ui_status.rfind("trying", 0) != 0)
+            s.ui_status = "measuring the screen copy before the HUD";
     } else if (!f.scene_output) {
-        s.ui_status = "off: the game's image before the UI was not found";
+        if (!s.cap_failed)
+            s.ui_status = "off: no picture without the HUD yet (screen copies: " + uicap::status() + "; " +
+                          std::to_string(s.cap_binds) + " passes on this screen buffer last frame)";
     } else if (f.scene_output == s.ui_rejected) {
         // keep the rejection message
     } else if (unorm_view_for(f.scene_output->GetDesc().Format) == DXGI_FORMAT_UNKNOWN ||
@@ -1667,6 +1732,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
     fr.probes = 0;
     s.ui_probe_pending[s.frame_index] = false;
+    if (ui_active) s.write_ui_table(s.frame_index);
     s.ring_head = 0;
     if (FAILED(fr.alloc->Reset()) || FAILED(s.cmd->Reset(fr.alloc, nullptr))) {
         return;
@@ -1709,7 +1775,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     fc.depth_mode[3] = f.proj_p14;
     fc.depth_mode[1] = 0.07f; // UI mask threshold
     fc.flags[2] = (is_srgb_format(s.bb_format) || s.rtv_format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 0.0f : 1.0f;
-    fc.flags[3] = 0.01f + f.depth_bias * 10.0f;
+    fc.flags[3] = 0.003f + f.depth_bias * 2.0f;
     const bool game_light = f.game_light && s.ensure_env_targets() && s.get_env_pso();
     fc.sun[0] = f.sun_color.x;
     fc.sun[1] = f.sun_color.y;
@@ -1835,10 +1901,10 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return queue_of(a) < queue_of(b); });
 
-    // soaked thin fabric is drawn blended, after the opaque parts so what is under it shows through
+    // see-through presets (glass) are drawn blended, after the opaque parts so what is behind them shows through
     auto see_through = [&](const Impl::Prim& p) {
         if (p.material < 0 || (size_t)p.material >= f.surfaces.size() || (size_t)p.material >= s.materials.size()) return false;
-        return f.surfaces[p.material].wet_clear * f.wetness > 0.02f && s.materials[p.material].alpha_mode != AlphaMode::Blend;
+        return f.surfaces[p.material].opacity < 0.999f && s.materials[p.material].alpha_mode != AlphaMode::Blend;
     };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         const int qa = queue_of(a) + (see_through(s.prims[a]) ? 500 : 0), qb = queue_of(b) + (see_through(s.prims[b]) ? 500 : 0);
@@ -1881,7 +1947,6 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         mc.params[2] = mat.unlit ? 1.0f : 0.0f;
         {
             const SurfacePreset sp = (has_mat && (size_t)p.material < f.surfaces.size()) ? f.surfaces[p.material] : surface_presets()[0];
-            const float w = std::clamp(f.wetness, 0.0f, 1.0f);
             if (sp.unlit) mc.params[2] = 1.0f;
             mc.surf0[0] = sp.toon;
             mc.surf0[1] = sp.roughness;
@@ -1889,9 +1954,8 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
             mc.surf0[3] = sp.metal;
             mc.surf1[0] = sp.sheen;
             mc.surf1[1] = sp.subsurface;
-            mc.surf1[2] = sp.wet_darken * w;
-            mc.surf1[3] = sp.wet_gloss * w;
-            mc.surf2[0] = see_through(p) ? sp.wet_clear * w : 0.0f;
+            mc.surf2[0] = std::clamp(sp.opacity, 0.0f, 1.0f);
+            mc.surf2[1] = std::string_view{sp.name} == "Glass" ? 1.0f : 0.0f;
         }
         s.cmd->SetGraphicsRoot32BitConstants(1, sizeof(mc) / 4, &mc, 0);
 
@@ -1927,7 +1991,11 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     if (ui_active) {
         s.cmd->SetPipelineState(s.mask_pso);
         D3D12_GPU_DESCRIPTOR_HANDLE ut = s.srv_heap->GetGPUDescriptorHandleForHeapStart();
-        ut.ptr += (UINT64)s.ui_slot * s.srv_inc;
+        ut.ptr += (UINT64)(s.ui_slot + (uint32_t)s.frame_index * 5) * s.srv_inc;
+        if (capture) {
+            const auto cb0 = transition(capture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            s.cmd->ResourceBarrier(1, &cb0);
+        }
         s.cmd->SetGraphicsRootDescriptorTable(3, ut);
         s.cmd->OMSetStencilRef(1);
         const bool measure = probe; // same cadence as the depth self-check
@@ -1940,6 +2008,10 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
             s.ui_probe_pending[s.frame_index] = true;
         }
         s.cmd->OMSetStencilRef(0);
+        if (capture) {
+            const auto cb1 = transition(capture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            s.cmd->ResourceBarrier(1, &cb1);
+        }
     }
     draw_prims(0, false);
 

@@ -16,6 +16,7 @@
 #include "../src/core/retarget.hpp"
 #include "../src/core/vrm.hpp"
 #include "../src/plugin/renderer.hpp"
+#include "../src/plugin/ui_capture.hpp"
 #include "../src/core/materials.hpp"
 #include "fake_skeleton.hpp"
 
@@ -768,10 +769,68 @@ int main(int argc, char** argv) {
             }
             scb->Release();
         }
+        // as in MH Rise: no image before the UI exists, the game draws the HUD straight onto the screen buffer in
+        // a later pass. The mod copies the buffer when the game binds it again (ui_capture) and masks with that.
+        {
+            f.scene_output = nullptr;
+            ID3D12DescriptorHeap* game_rtv = nullptr;
+            D3D12_DESCRIPTOR_HEAP_DESC hd3{};
+            hd3.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            hd3.NumDescriptors = 2;
+            g.dev->CreateDescriptorHeap(&hd3, __uuidof(ID3D12DescriptorHeap), (void**)&game_rtv);
+            const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            D3D12_CPU_DESCRIPTOR_HANDLE hs[2];
+            for (UINT i = 0; i < 2; ++i) {
+                ID3D12Resource* b = nullptr;
+                g.sc->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&b);
+                hs[i] = game_rtv->GetCPUDescriptorHandleForHeapStart();
+                hs[i].ptr += (SIZE_T)i * inc;
+                g.dev->CreateRenderTargetView(b, nullptr, hs[i]);
+                uicap::map_handle(hs[i].ptr, b); // done by the game-thread mapper in the plugin
+                b->Release();
+            }
+            const UINT bi = g.sc->GetCurrentBackBufferIndex();
+            ID3D12Resource* bb = nullptr;
+            g.sc->GetBuffer(bi, __uuidof(ID3D12Resource), (void**)&bb);
+            auto game_frame_sc = [&]() {
+                g.begin();
+                auto b0 = tr(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                g.cmd->ResourceBarrier(1, &b0);
+                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // scene / tonemap pass
+                g.cmd->ClearRenderTargetView(hs[bi], bg, 0, nullptr);
+                g.cmd->OMSetRenderTargets(1, &hs[bi], FALSE, nullptr); // HUD pass
+                g.cmd->ClearRenderTargetView(hs[bi], white, 1, &box);
+                auto b1 = tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                g.cmd->ResourceBarrier(1, &b1);
+                g.submit();
+            };
+            f.ui_mask = true;
+            for (int i = 0; i < 60; ++i) {
+                game_frame_sc();
+                r.begin_present(true);
+                r.render(f);
+                g.wait();
+            }
+            ID3D12Resource* keep = g_target;
+            g_target = bb;
+            const long covered_cap = non_white_in_box();
+            const double lc = mean_changed_luma(g, bg);
+            if (!save_backbuffer(g, out + "_hudcopy.png")) ++fails;
+            g_target = keep;
+            std::printf("HUD copy: %s [%s]; avatar pixels over the HUD box %ld; avatar still drawn (luma %.1f)\n", r.ui_status().c_str(),
+                        uicap::status().c_str(), covered_cap, lc);
+            if (covered_cap > covered_before / 50 || r.ui_status().find("screen copy") == std::string::npos || lc < 1.0) {
+                std::printf("FAIL: HUD copy not used\n");
+                ++fails;
+            }
+            r.begin_present(false);
+            bb->Release();
+            game_rtv->Release();
+        }
         f.scene_output = nullptr;
     }
 
-    // 7) surface presets and water: guessed presets dry, soaked (darker) and with thin cloth soaked (see-through)
+    // 7) surface presets: the avatar's own look, the guessed presets, and the top turned into glass
     {
         f.scene_depth = nullptr;
         f.occlusion = false;
@@ -779,21 +838,22 @@ int main(int argc, char** argv) {
         f.ui_mask = false;
         f.scene_output = nullptr;
         const float bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
-        f.surfaces.clear();
+        std::vector<SurfacePreset> guessed;
         for (const auto& m : model.materials) {
             const int gi = guess_surface_preset(m.name, m.unlit);
-            f.surfaces.push_back(surface_presets()[gi]);
+            guessed.push_back(surface_presets()[gi]);
             std::printf("  material %-45s -> %s\n", m.name.c_str(), surface_presets()[gi].name);
         }
         double l[3]{};
-        const char* nm[3] = {"_dry.png", "_wet.png", "_wet_thin.png"};
+        const char* nm[3] = {"_toon.png", "_presets.png", "_glass.png"};
         for (int k = 0; k < 3; ++k) {
-            f.wetness = k == 0 ? 0.0f : 1.0f;
+            f.surfaces.clear();
+            if (k >= 1) f.surfaces = guessed;
             if (k == 2) {
                 for (size_t i = 0; i < model.materials.size(); ++i)
                     if (model.materials[i].name.find("Tops") != std::string::npos ||
                         model.materials[i].name.find("Onepiece") != std::string::npos)
-                        f.surfaces[i] = surface_presets()[surface_preset_index("Thin cloth")];
+                        f.surfaces[i] = surface_presets()[surface_preset_index("Glass")];
             }
             clear_backbuffer(g, rtv_heap, bg);
             r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
@@ -801,13 +861,12 @@ int main(int argc, char** argv) {
             l[k] = mean_changed_luma(g, bg);
             if (!save_backbuffer(g, out + nm[k])) ++fails;
         }
-        std::printf("materials: mean luma dry %.1f, wet %.1f, wet with thin cloth %.1f\n", l[0], l[1], l[2]);
+        std::printf("materials: mean luma toon %.1f, presets %.1f, glass top %.1f\n", l[0], l[1], l[2]);
         if (!(l[0] > 1.0 && l[1] > 1.0 && std::fabs(l[1] - l[0]) > 0.3 && std::fabs(l[2] - l[1]) > 0.3)) {
-            std::printf("FAIL: wetness has no visible effect\n");
+            std::printf("FAIL: presets have no visible effect\n");
             ++fails;
         }
         f.surfaces.clear();
-        f.wetness = 0.0f;
     }
 
     // 6) loading screen detection: the brightness of the middle of the swap chain's current back buffer

@@ -6,18 +6,19 @@
 namespace vam {
 
 const std::vector<SurfacePreset>& surface_presets() {
-    //                 name           description                                                    toon  rough spec  metal sheen sss   wdark wgloss wclear unlit
+    //                 name           description                                                    toon  rough spec  metal sheen sss  opacity unlit
     static const std::vector<SurfacePreset> p = {
-        {"VRoid toon", "The avatar's own flat anime shading (faces, eyes)",               1.00f, 0.60f, 0.00f, 0.0f, 0.00f, 0.0f, 0.15f, 0.45f, 0.00f, false},
-        {"Skin", "Soft light, light glow through the edges, glistens when wet",            0.35f, 0.55f, 0.20f, 0.0f, 0.05f, 0.6f, 0.08f, 0.90f, 0.00f, false},
-        {"Cloth", "Matte fabric; darker when soaked",                                      0.30f, 0.90f, 0.04f, 0.0f, 0.35f, 0.1f, 0.45f, 0.25f, 0.00f, false},
-        {"Thin cloth", "Light fabric (shirts, stockings); turns see-through when soaked",   0.30f, 0.85f, 0.04f, 0.0f, 0.30f, 0.2f, 0.35f, 0.30f, 0.40f, false},
-        {"Leather", "Boots, belts, gloves; satin highlights",                              0.25f, 0.45f, 0.35f, 0.0f, 0.05f, 0.0f, 0.25f, 0.70f, 0.00f, false},
-        {"Metal", "Armour, buckles, jewellery; coloured reflections",                      0.15f, 0.30f, 1.00f, 1.0f, 0.00f, 0.0f, 0.00f, 0.50f, 0.00f, false},
-        {"Hair", "Hair highlights; clumps and darkens when wet",                           0.50f, 0.40f, 0.35f, 0.0f, 0.10f, 0.2f, 0.30f, 0.80f, 0.00f, false},
-        {"Glossy", "Plastic, latex, lacquer",                                              0.30f, 0.20f, 0.60f, 0.0f, 0.00f, 0.0f, 0.05f, 0.50f, 0.00f, false},
-        {"Fur / wool", "Very soft and fuzzy; soaks up water",                              0.20f, 1.00f, 0.00f, 0.0f, 0.60f, 0.3f, 0.50f, 0.10f, 0.00f, false},
-        {"Unlit", "No lighting at all (glowing parts, decals)",                            1.00f, 1.00f, 0.00f, 0.0f, 0.00f, 0.0f, 0.00f, 0.00f, 0.00f, true},
+        {"VRoid toon", "The avatar's own flat anime shading (faces, eyes)",            1.00f, 0.60f, 0.00f, 0.0f, 0.00f, 0.0f, 1.00f, false},
+        {"Skin", "Soft light, light glows through the edges",                          0.35f, 0.55f, 0.20f, 0.0f, 0.05f, 0.6f, 1.00f, false},
+        {"Cloth", "Matte fabric",                                                       0.30f, 0.90f, 0.04f, 0.0f, 0.35f, 0.1f, 1.00f, false},
+        {"Thin cloth", "Light fabric (shirts, stockings); a little light through",      0.30f, 0.85f, 0.04f, 0.0f, 0.30f, 0.35f, 1.00f, false},
+        {"Leather", "Boots, belts, gloves; satin highlights",                           0.25f, 0.45f, 0.35f, 0.0f, 0.05f, 0.0f, 1.00f, false},
+        {"Metal", "Armour, buckles, jewellery; coloured reflections",                   0.15f, 0.30f, 1.00f, 1.0f, 0.00f, 0.0f, 1.00f, false},
+        {"Hair", "Hair highlights",                                                      0.50f, 0.40f, 0.35f, 0.0f, 0.10f, 0.2f, 1.00f, false},
+        {"Glossy", "Plastic, latex, lacquer",                                           0.30f, 0.20f, 0.60f, 0.0f, 0.00f, 0.0f, 1.00f, false},
+        {"Fur / wool", "Very soft and fuzzy",                                           0.20f, 1.00f, 0.00f, 0.0f, 0.60f, 0.3f, 1.00f, false},
+        {"Glass", "Clear, tinted by the colour; reflects at the edges (visors, lenses)", 0.00f, 0.05f, 1.00f, 0.0f, 0.00f, 0.0f, 0.25f, false},
+        {"Unlit", "No lighting at all (glowing parts, decals)",                         1.00f, 1.00f, 0.00f, 0.0f, 0.00f, 0.0f, 1.00f, true},
     };
     return p;
 }
@@ -51,6 +52,7 @@ int guess_surface_preset(const std::string& material_name, bool unlit) {
     if (has(n, "shoe") || has(n, "boot") || has(n, "leather") || has(n, "belt") || has(n, "glove")) return idx("Leather");
     if (has(n, "sock") || has(n, "stocking") || has(n, "tights") || has(n, "lace") || has(n, "veil")) return idx("Thin cloth");
     if (has(n, "fur") || has(n, "wool")) return idx("Fur / wool");
+    if (has(n, "glass") || has(n, "lens") || has(n, "visor")) return idx("Glass");
     if (has(n, "cloth") || has(n, "tops") || has(n, "bottoms") || has(n, "onepiece") || has(n, "dress") || has(n, "skirt") || has(n, "shirt"))
         return idx("Cloth");
     return idx("VRoid toon");

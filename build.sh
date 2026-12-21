@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 CXX=${CXX:-x86_64-w64-mingw32-g++-posix}
 FLAGS="-std=c++20 -O2 -static -static-libgcc -static-libstdc++ -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -Wall -Wno-unused-function -Wno-missing-field-initializers"
 CORE="src/core/vrm.cpp src/core/skeleton_map.cpp src/core/retarget.cpp src/core/materials.cpp"
-PLUGIN="src/plugin/plugin.cpp src/plugin/game.cpp src/plugin/renderer.cpp src/plugin/re_api.cpp"
+PLUGIN="src/plugin/plugin.cpp src/plugin/game.cpp src/plugin/renderer.cpp src/plugin/re_api.cpp src/plugin/ui_capture.cpp"
 LIBS="-ld3d12 -ldxgi -luuid -lole32"
 
 mkdir -p build/win build/host dist
@@ -22,7 +22,7 @@ $CXX $FLAGS -shared -o build/win/VRoidAvatar.dll $PLUGIN $CORE $LIBS
 x86_64-w64-mingw32-strip build/win/VRoidAvatar.dll
 
 echo "== render test (optional, run on Windows or Wine)"
-$CXX $FLAGS -o build/win/render_test.exe tests/render_test.cpp src/plugin/renderer.cpp src/plugin/re_api.cpp $CORE $LIBS -lgdi32
+$CXX $FLAGS -o build/win/render_test.exe tests/render_test.cpp src/plugin/renderer.cpp src/plugin/re_api.cpp src/plugin/ui_capture.cpp $CORE $LIBS -lgdi32
 $CXX $FLAGS -o build/win/plugin_smoke.exe tests/plugin_smoke.cpp
 
 echo "== package"

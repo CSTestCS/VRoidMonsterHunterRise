@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/math.hpp"
@@ -73,11 +74,20 @@ private:
 // Hides (and restores) the hunter's own meshes, keeping weapons/kinsects etc. visible.
 class MeshHider {
 public:
-    void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) { m_keep = lowercase_substrings; }
+    void set_keep_patterns(const std::vector<std::string>& lowercase_substrings) {
+        if (lowercase_substrings != m_keep) {
+            m_decided.clear();
+            m_frames_since_scan = 100000;
+        }
+        m_keep = lowercase_substrings;
+    }
     void set_hide_shadows(bool v) { m_hide_shadows = v; }
     // Keep meshes that are not skinned to the hunter's body (weapons, kinsect, bottles...) visible.
     void set_show_weapons(bool v) {
-        if (v != m_show_weapons) m_frames_since_scan = 100000; // rescan now
+        if (v != m_show_weapons) {
+            m_frames_since_scan = 100000; // rescan now
+            m_decided.clear();
+        }
         m_show_weapons = v;
     }
 
@@ -110,6 +120,7 @@ private:
         bool hide;
     };
     std::vector<Entry> m_entries;
+    std::unordered_map<void*, std::pair<std::string, bool>> m_decided; // mesh -> (object name, hide)
     std::vector<void*> m_scene_gos;
     std::vector<std::pair<std::string, bool>> m_scan_names;
     std::vector<std::string> m_scan_kinds;
@@ -128,41 +139,6 @@ private:
 
 CameraSnapshot read_camera();
 
-// How wet the hunter is (0..1), read from the game's own material parameters on the hunter's meshes (any float
-// variable whose name contains "wet"), so the avatar soaks and dries with the hunter.
-class HunterWetness {
-public:
-    // Cheap per call: the material variable names are looked up a few at a time, each mesh only once.
-    void update(void* player, const std::vector<void*>& meshes);
-    float value() const { return m_value; }
-    const std::string& source() const { return m_source; }
-
-private:
-    struct Var {
-        void* mesh;
-        uint32_t material;
-        uint32_t index;
-        std::string name;
-    };
-    struct Pending { // a mesh whose material variables are being looked through
-        void* mesh;
-        uint32_t materials;
-        uint32_t material;
-        uint32_t vars;   // in the current material (0 = not read yet)
-        uint32_t var;
-    };
-    // a field on the player object (or an object it holds) whose name contains "wet"
-    void* m_player{nullptr};
-    void* m_field_owner{nullptr};
-    re::FieldInfo m_field{};
-    bool m_have_field{false};
-    std::vector<void*> m_known;  // meshes already looked through (or being looked through)
-    std::vector<Pending> m_pending;
-    std::vector<Var> m_vars;
-    float m_value{0.0f};
-    int m_cooldown{0};
-    std::string m_source{"hunter not scanned yet"};
-};
 
 // Finds the game's scene depth buffer (used so terrain/walls/monsters can hide the avatar).
 class SceneDepthFinder {
@@ -205,6 +181,20 @@ private:
     int m_tree_age{0};
 };
 
+// Pairs the game's swap chain buffers with the render target view handles it draws into them with (read from the
+// Output layer's render targets), so the HUD capture (ui_capture.hpp) knows which binds are the screen.
+class UiCaptureMapper {
+public:
+    void update(uint32_t backbuffer_w, uint32_t backbuffer_h);
+    const std::string& status() const { return m_status; }
+
+private:
+    std::vector<void*> m_layers;
+    int m_cooldown{0};
+    int m_age{0};
+    std::string m_status{"not started"};
+};
+
 // The game's main directional light (sun / moon), read from the scene's via.render.DirectionalLight components.
 struct SunSnapshot {
     bool valid{false};
@@ -217,13 +207,19 @@ struct SunSnapshot {
 
 class GameSun {
 public:
-    // Call every frame on the game thread; rescans about once per second.
-    void update();
+    // Call every frame on the game thread. The scene-wide light search (slow) runs only when `area` changes (a load)
+    // or the cached lights disappear; the cached lights are re-read twice a second.
+    void update(uint64_t area);
     const SunSnapshot& get() const { return m_sun; }
 
 private:
+    void search();
+    void evaluate();
     SunSnapshot m_sun;
+    std::vector<void*> m_lights;
+    uint64_t m_area{~0ull};
     int m_cooldown{0};
+    int m_search_cooldown{0};
 };
 
 } // namespace vam
