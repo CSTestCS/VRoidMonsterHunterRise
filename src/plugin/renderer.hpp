@@ -8,6 +8,7 @@
 
 #include "../core/math.hpp"
 #include "../core/vrm.hpp"
+#include "../core/materials.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -34,6 +35,10 @@ struct FrameData {
     Vec3 light_dir{0.3f, 0.8f, 0.5f}; // towards the light, world space
     bool flip_winding{false};
     float depth_bias{0.0005f};
+    // surface preset per avatar material (by material index; missing = the avatar's own toon look) and how wet the
+    // hunter is (0 dry .. 1 soaked)
+    std::vector<SurfacePreset> surfaces;
+    float wetness{0.0f};
     // scene depth comparison: our projection's z terms (z_ndc = -p10 + p14 / distance) and how far in front of the
     // avatar a surface must be to hide it
     float proj_p10{-1.0f};

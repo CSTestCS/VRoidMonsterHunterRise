@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../src/core/retarget.hpp"
+#include "../src/core/materials.hpp"
 #include "../src/core/skeleton_map.hpp"
 #include "../src/core/vrm.hpp"
 #include "fake_skeleton.hpp"
@@ -513,6 +514,33 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 16; ++k) diff = std::max(diff, std::fabs(pp[i].m[k] - pn[i].m[k]));
         CHECK(diff < 1e-4f, "physics off does not restore the rest pose");
         if (!out_prefix.empty()) render_ppm(m, pp, out_prefix + "_physics_off.ppm", root_rot, root_pos);
+    }
+
+    // surface presets: names round-trip, VRoid material names get sensible guesses
+    {
+        for (size_t i = 0; i < surface_presets().size(); ++i)
+            CHECK(surface_preset_index(surface_presets()[i].name) == (int)i, "preset %s does not round-trip", surface_presets()[i].name);
+        CHECK(surface_preset_index("cloth") == surface_preset_index("Cloth"), "preset names are case sensitive");
+        CHECK(surface_preset_index("nonsense") == -1, "unknown preset accepted");
+        struct G {
+            const char* mat;
+            const char* want;
+        } gs[] = {{"N00_000_00_Body_00_SKIN (Instance)", "Skin"},
+                  {"N00_000_00_Face_00_SKIN (Instance)", "VRoid toon"},
+                  {"N00_000_00_EyeIris_00_EYE (Instance)", "VRoid toon"},
+                  {"N00_000_Hair_00_HAIR_01 (Instance)", "Hair"},
+                  {"N00_010_01_Onepiece_00_CLOTH_01 (Instance)", "Cloth"},
+                  {"N00_008_01_Shoes_01_CLOTH (Instance)", "Leather"},
+                  {"Stockings", "Thin cloth"},
+                  {"ArmorPlate", "Metal"}};
+        for (const auto& g : gs) {
+            const int gi = guess_surface_preset(g.mat, false);
+            CHECK(gi >= 0 && std::string(surface_presets()[gi].name) == g.want, "material %s guessed as %s, expected %s", g.mat,
+                  gi >= 0 ? surface_presets()[gi].name : "?", g.want);
+        }
+        CHECK(std::string(surface_presets()[guess_surface_preset("Body_SKIN", true)].name) == "Unlit", "unlit material not kept unlit");
+        for (const auto& p : surface_presets())
+            CHECK(p.toon >= 0 && p.toon <= 1 && p.wet_clear >= 0 && p.wet_clear < 0.8f && p.wet_darken < 0.8f, "preset %s out of range", p.name);
     }
 
     std::printf(g_fail ? "== %d FAILURES\n" : "== all checks passed\n", g_fail);

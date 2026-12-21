@@ -16,6 +16,7 @@
 #include "../src/core/retarget.hpp"
 #include "../src/core/vrm.hpp"
 #include "../src/plugin/renderer.hpp"
+#include "../src/core/materials.hpp"
 #include "fake_skeleton.hpp"
 
 using namespace vam;
@@ -721,7 +722,92 @@ int main(int argc, char** argv) {
             std::printf("FAIL: mismatched pre-UI image not rejected\n");
             ++fails;
         }
+        // the game's UI layer on its own (transparent except the UI): used through its alpha
+        {
+            ID3D12Resource* layer = make_preui(black);
+            g.begin();
+            auto b0 = tr(layer, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            g.cmd->ResourceBarrier(1, &b0);
+            const float clear0[4] = {0, 0, 0, 0};
+            const float ui[4] = {1, 1, 1, 1};
+            const D3D12_RECT ob{(LONG)(ow * 0.30f), (LONG)(oh * 0.30f), (LONG)(ow * 0.70f), (LONG)(oh * 0.42f)};
+            g.cmd->ClearRenderTargetView(heap2->GetCPUDescriptorHandleForHeapStart(), clear0, 0, nullptr);
+            g.cmd->ClearRenderTargetView(heap2->GetCPUDescriptorHandleForHeapStart(), ui, 1, &ob);
+            auto b1 = tr(layer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            g.cmd->ResourceBarrier(1, &b1);
+            g.submit();
+            g.wait();
+            f.scene_output = layer;
+            for (int i = 0; i < 15 * 12; ++i) {
+                game_frame();
+                r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            }
+            g.wait();
+            game_frame();
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            const long covered_layer = non_white_in_box();
+            std::printf("UI layer image: %s; avatar pixels over the box %ld\n", r.ui_status().c_str(), covered_layer);
+            if (r.ui_status().find("UI layer") == std::string::npos || covered_layer > covered_before / 20) {
+                std::printf("FAIL: UI layer image not used\n");
+                ++fails;
+            }
+        }
+        // a swap chain buffer (an earlier finished frame) must be rejected at once
+        {
+            ID3D12Resource* scb = nullptr;
+            g.sc->GetBuffer(0, __uuidof(ID3D12Resource), (void**)&scb);
+            f.scene_output = scb;
+            game_frame();
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            std::printf("swap chain buffer offered: %s\n", r.ui_status().c_str());
+            if (r.ui_rejected() != scb || r.ui_status().find("screen itself") == std::string::npos) {
+                std::printf("FAIL: swap chain buffer not rejected\n");
+                ++fails;
+            }
+            scb->Release();
+        }
         f.scene_output = nullptr;
+    }
+
+    // 7) surface presets and water: guessed presets dry, soaked (darker) and with thin cloth soaked (see-through)
+    {
+        f.scene_depth = nullptr;
+        f.occlusion = false;
+        f.game_light = false;
+        f.ui_mask = false;
+        f.scene_output = nullptr;
+        const float bg[4] = {0.35f, 0.45f, 0.55f, 1.0f};
+        f.surfaces.clear();
+        for (const auto& m : model.materials) {
+            const int gi = guess_surface_preset(m.name, m.unlit);
+            f.surfaces.push_back(surface_presets()[gi]);
+            std::printf("  material %-45s -> %s\n", m.name.c_str(), surface_presets()[gi].name);
+        }
+        double l[3]{};
+        const char* nm[3] = {"_dry.png", "_wet.png", "_wet_thin.png"};
+        for (int k = 0; k < 3; ++k) {
+            f.wetness = k == 0 ? 0.0f : 1.0f;
+            if (k == 2) {
+                for (size_t i = 0; i < model.materials.size(); ++i)
+                    if (model.materials[i].name.find("Tops") != std::string::npos ||
+                        model.materials[i].name.find("Onepiece") != std::string::npos)
+                        f.surfaces[i] = surface_presets()[surface_preset_index("Thin cloth")];
+            }
+            clear_backbuffer(g, rtv_heap, bg);
+            r.render_to(f, g_target, D3D12_RESOURCE_STATE_COMMON);
+            g.wait();
+            l[k] = mean_changed_luma(g, bg);
+            if (!save_backbuffer(g, out + nm[k])) ++fails;
+        }
+        std::printf("materials: mean luma dry %.1f, wet %.1f, wet with thin cloth %.1f\n", l[0], l[1], l[2]);
+        if (!(l[0] > 1.0 && l[1] > 1.0 && std::fabs(l[1] - l[0]) > 0.3 && std::fabs(l[2] - l[1]) > 0.3)) {
+            std::printf("FAIL: wetness has no visible effect\n");
+            ++fails;
+        }
+        f.surfaces.clear();
+        f.wetness = 0.0f;
     }
 
     // 6) loading screen detection: the brightness of the middle of the swap chain's current back buffer

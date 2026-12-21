@@ -51,6 +51,7 @@ inline InvokeResult invoke(REFrameworkMethodHandle m, void* thisptr, void* arg0)
 // Calls a method by name on a managed object (looked up on the object's runtime type).
 InvokeResult call(void* obj, const char* method);
 InvokeResult call(void* obj, const char* method, void* arg0);
+InvokeResult call_args(void* obj, const char* method, void** args, unsigned int nargs);
 
 bool is_managed(void* p);
 REFrameworkTypeDefinitionHandle type_of(void* managed);

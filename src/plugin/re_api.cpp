@@ -104,6 +104,11 @@ InvokeResult call(void* obj, const char* method) {
     return invoke(method_on_object(obj, method), obj, nullptr, 0);
 }
 
+InvokeResult call_args(void* obj, const char* method, void** args, unsigned int nargs) {
+    if (obj == nullptr) return {};
+    return invoke(method_on_object(obj, method), obj, args, nargs);
+}
+
 InvokeResult call(void* obj, const char* method, void* arg0) {
     if (!is_managed(obj)) return {};
     void* a[1] = {arg0};

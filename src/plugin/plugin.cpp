@@ -31,7 +31,7 @@ using namespace vam;
 
 namespace {
 
-constexpr const char* kVersion = "1.3.1";
+constexpr const char* kVersion = "1.4.0";
 
 // ----------------------------------------------------------------------------------------------
 // Settings
@@ -66,6 +66,11 @@ struct Settings {
     float physics_inertia{0.5f};
     float physics_gravity{1.0f};
     float physics_stiffness{1.0f};
+    // materials: avatar file -> { material name -> surface preset name }
+    json materials = json::object();
+    // water: "auto" (follow the hunter), "off", "manual" (wetness_manual)
+    std::string wetness_mode{"auto"};
+    float wetness_manual{0.0f};
 
     void from_json(const json& j) {
         enabled = j.value("enabled", enabled);
@@ -104,6 +109,9 @@ struct Settings {
         physics_inertia = std::clamp(j.value("physics_inertia", physics_inertia), 0.0f, 1.0f);
         physics_gravity = std::clamp(j.value("physics_gravity", physics_gravity), 0.0f, 5.0f);
         physics_stiffness = std::clamp(j.value("physics_stiffness", physics_stiffness), 0.0f, 5.0f);
+        if (j.contains("materials")) materials = j["materials"].is_object() ? j["materials"] : json::object(); // Lua writes {} as []
+        wetness_mode = j.value("wetness_mode", wetness_mode);
+        wetness_manual = std::clamp(j.value("wetness_manual", wetness_manual), 0.0f, 1.0f);
     }
 
     json to_json() const {
@@ -133,7 +141,10 @@ struct Settings {
                     {"physics", physics},
                     {"physics_inertia", physics_inertia},
                     {"physics_gravity", physics_gravity},
-                    {"physics_stiffness", physics_stiffness}};
+                    {"physics_stiffness", physics_stiffness},
+                    {"materials", materials},
+                    {"wetness_mode", wetness_mode},
+                    {"wetness_manual", wetness_manual}};
     }
 };
 
@@ -245,6 +256,12 @@ struct State {
     bool hunter_present{false};
 
     MeshHider hider;
+    HunterWetness wet;
+    float wetness{0.0f};             // smoothed, what the avatar shows
+    std::vector<SurfacePreset> surfaces; // per avatar material
+    std::vector<std::string> surface_names;
+    std::vector<std::string> surface_auto;
+    int surfaces_age{1000};
     SceneDepthFinder depth;
     GameSun sun;
     Vec3 sun_dir_smoothed{0, 0, 0};
@@ -394,6 +411,7 @@ void write_status() {
     s["scale"] = g->rt_ok ? g->retargeter.last_scale() : 0.0f;
     s["depth"] = g->depth.status();
     s["camera"] = g->cam_debug;
+    s["wetness"] = std::to_string((int)std::lround(g->wetness * 10.0f) * 10) + "% (" + g->wet.source() + ")";
     {
         const auto& sun = g->sun.get();
         s["sun"] = json{{"found", sun.valid},
@@ -409,6 +427,18 @@ void write_status() {
         s["renderer"] = g->renderer_status;
         s["avatar_check"] = g->check_status;
         s["ui_layering"] = g->ui_status + " [" + g->scene_out.status() + "]";
+        {
+            json mats = json::array();
+            if (g->avatar.model) {
+                const auto& ms = g->avatar.model->materials;
+                for (size_t i = 0; i < ms.size() && i < g->surface_names.size(); ++i)
+                    mats.push_back(json{{"name", ms[i].name}, {"preset", g->surface_names[i]}, {"auto", g->surface_auto[i]}});
+            }
+            s["materials"] = mats;
+            json presets = json::array();
+            for (const auto& p : surface_presets()) presets.push_back(json{{"name", p.name}, {"description", p.description}});
+            s["surface_presets"] = presets;
+        }
         s["game_picture"] = std::string{g->scene_visible ? "visible" : "waiting for the loading screen / fade to end"} +
                             (g->frame_luma < 0 ? " (brightness not measurable)" : "");
         s["gpu_error"] = g->gpu_error;
@@ -923,6 +953,45 @@ void on_begin_rendering() {
         fd.shade_strength = st.settings.shade_strength;
         fd.flip_winding = st.settings.flip_winding;
         fd.depth_bias = st.settings.depth_bias;
+        // surface presets: the player's choice for this avatar, else a guess from the material's name
+        if (++st.surfaces_age > 30 || st.surfaces.size() != st.avatar.model->materials.size()) {
+            st.surfaces_age = 0;
+            const json* chosen = nullptr;
+            if (st.settings.materials.contains(st.avatar.file) && st.settings.materials[st.avatar.file].is_object())
+                chosen = &st.settings.materials[st.avatar.file];
+            std::vector<SurfacePreset> sv;
+            std::vector<std::string> names, autos;
+            for (const auto& m : st.avatar.model->materials) {
+                const int guess = guess_surface_preset(m.name, m.unlit);
+                int idx = guess;
+                if (chosen && chosen->contains(m.name) && (*chosen)[m.name].is_string()) {
+                    const int c = surface_preset_index((*chosen)[m.name].get<std::string>());
+                    if (c >= 0) idx = c;
+                }
+                sv.push_back(surface_presets()[idx]);
+                names.push_back(surface_presets()[idx].name);
+                autos.push_back(surface_presets()[guess].name);
+            }
+            std::lock_guard lk{st.mtx};
+            st.surfaces = std::move(sv);
+            st.surface_names = std::move(names);
+            st.surface_auto = std::move(autos);
+        }
+        fd.surfaces = st.surfaces;
+        // water: follow the hunter's own wetness (read from the game's materials on the hunter)
+        {
+            float target = 0.0f;
+            if (st.settings.wetness_mode == "manual") {
+                target = st.settings.wetness_manual;
+            } else if (st.settings.wetness_mode != "off") {
+                st.wet.update(st.hider.meshes());
+                target = st.wet.value();
+            }
+            // soaking is quick, drying slow
+            const float rate = target > st.wetness ? 0.08f : 0.01f;
+            st.wetness += (target - st.wetness) * rate;
+            fd.wetness = st.wetness;
+        }
         {
             // default: light from above, slightly behind and to the left of the camera
             const Mat4 inv_view = cam_view.inverse();

@@ -18,6 +18,7 @@ local defaults = {
     toggle_key = "F7",
     game_lighting = true, light_exposure = 1.0, light_saturation = 0.35,
     physics = true, physics_inertia = 0.5, physics_gravity = 1.0, physics_stiffness = 1.0,
+    wetness_mode = "auto", wetness_manual = 0.0,
 }
 for k, v in pairs(defaults) do
     if settings[k] == nil then settings[k] = v end
@@ -110,6 +111,59 @@ re.on_draw_ui(function()
         slider("Toon shadow strength", "shade_strength", 0.0, 1.0)
         checkbox("Hidden behind scenery", "occlusion", "Uses the game's depth buffer so walls and monsters can cover the avatar")
         checkbox("Game UI in front of the avatar", "ui_over_avatar", "Keeps the HUD, name tags and menus drawn over the avatar")
+        imgui.tree_pop()
+    end
+
+    if imgui.tree_node("Materials & water") then
+        local presets = status.surface_presets or {}
+        local names = {}
+        for i, p in ipairs(presets) do names[i] = p.name end
+        local file = status.avatar_file or ""
+        if type(settings.materials) ~= "table" then settings.materials = {} end
+        local mine = settings.materials[file]
+        if type(mine) ~= "table" then mine = {} end
+
+        -- water
+        local modes = { "Follow the hunter", "Always dry", "Fixed (slider)" }
+        local mode_keys = { "auto", "off", "manual" }
+        local cur = 1
+        for i, k in ipairs(mode_keys) do if settings.wetness_mode == k then cur = i end end
+        local cm, mi = imgui.combo("Wetness", cur, modes)
+        if cm then settings.wetness_mode = mode_keys[mi]; save() end
+        if imgui.is_item_hovered() then
+            imgui.set_tooltip("Wet surfaces get darker and shinier, and thin cloth turns see-through.\n" ..
+                "'Follow the hunter' copies the hunter's own wetness from the game.")
+        end
+        if settings.wetness_mode == "manual" then slider("Wetness amount", "wetness_manual", 0.0, 1.0) end
+        if status.wetness then imgui.text("  Current wetness: " .. tostring(status.wetness)) end
+
+        -- one preset per material of this avatar, saved for this avatar file
+        local mats = status.materials or {}
+        if #mats == 0 or #names == 0 then
+            imgui.text("(load an avatar to edit its materials)")
+        else
+            imgui.text("Surface of each part (saved for " .. file .. "):")
+            for i, m in ipairs(mats) do
+                local label = tostring(m.name):gsub(" %(Instance%)", ""):gsub("^N%d+_%d+_%d*_?", "")
+                local chosen = mine[m.name] or m.auto
+                local idx = 1
+                for j, n in ipairs(names) do if n == chosen then idx = j end end
+                local changed, v = imgui.combo(label .. "##mat" .. i, idx, names)
+                if changed then
+                    mine[m.name] = names[v]
+                    settings.materials[file] = mine
+                    save()
+                end
+                if imgui.is_item_hovered() then
+                    local d = presets[idx] and presets[idx].description or ""
+                    imgui.set_tooltip(tostring(m.name) .. "\n" .. d .. "\n(automatic choice: " .. tostring(m.auto) .. ")")
+                end
+            end
+            if imgui.button("Reset this avatar's materials to automatic") then
+                settings.materials[file] = nil
+                save()
+            end
+        end
         imgui.tree_pop()
     end
 

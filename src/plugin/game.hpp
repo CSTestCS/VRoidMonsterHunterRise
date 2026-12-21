@@ -89,6 +89,13 @@ public:
     const std::vector<std::pair<std::string, bool>>& last_scan() const { return m_scan_names; }
     int hidden_count() const;
     const std::string& method() const { return m_method_name; }
+    // the hunter's body meshes found by the last scan (via.render.Mesh components)
+    std::vector<void*> meshes() const {
+        std::vector<void*> v;
+        for (const auto& e : m_entries)
+            if (e.hide) v.push_back(e.mesh);
+        return v;
+    }
 
 private:
     void scan(void* game_object, const Vec3& player_pos, bool include_scene);
@@ -118,6 +125,28 @@ private:
 };
 
 CameraSnapshot read_camera();
+
+// How wet the hunter is (0..1), read from the game's own material parameters on the hunter's meshes (any float
+// variable whose name contains "wet"), so the avatar soaks and dries with the hunter.
+class HunterWetness {
+public:
+    void update(const std::vector<void*>& meshes);
+    float value() const { return m_value; }
+    const std::string& source() const { return m_source; }
+
+private:
+    struct Var {
+        void* mesh;
+        uint32_t material;
+        uint32_t index;
+        std::string name;
+    };
+    std::vector<void*> m_meshes;
+    std::vector<Var> m_vars;
+    float m_value{0.0f};
+    int m_cooldown{0};
+    std::string m_source{"hunter not scanned yet"};
+};
 
 // Finds the game's scene depth buffer (used so terrain/walls/monsters can hide the avatar).
 class SceneDepthFinder {
@@ -152,7 +181,12 @@ private:
     int m_cooldown{0};
     std::vector<ID3D12Resource*> m_rejected; // compared only
     std::string m_status{"not searched yet"};
-    std::string m_tried;
+    std::vector<void*> m_overlays;                       // UI (overlay) and output layers
+    std::vector<std::pair<void*, uint32_t>> m_scan_hits;  // (layer, offset) holding a screen-sized colour target
+    size_t m_scan_layer{0};
+    uint32_t m_scan_off{0};
+    bool m_scanned{false};
+    int m_tree_age{0};
 };
 
 // The game's main directional light (sun / moon), read from the scene's via.render.DirectionalLight components.

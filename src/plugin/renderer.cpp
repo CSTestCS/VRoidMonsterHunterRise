@@ -32,7 +32,7 @@ cbuffer Frame : register(b0) {
     float4 g_vp3;
     float4 g_camera_pos;
     float4 g_light_dir;      // xyz: direction towards the light
-    float4 g_light;          // x: brightness, y: ambient, z: shade strength
+    float4 g_light;          // x: brightness, y: ambient, z: shade strength, w: UI mask from the UI layer's alpha
     float4 g_screen;         // back buffer w,h, scene depth w,h
     float4 g_flags;          // x: occlusion, y: occlusion margin (m), z: encode sRGB, w: relative depth tolerance
     float4 g_sun;            // rgb: game sun color (luminance 1), w: 1 = light from the game
@@ -46,6 +46,9 @@ cbuffer Material : register(b1) {
     float4 m_shade_toony;    // rgb shade color, w: shading toony
     float4 m_emissive_shift; // rgb emissive, w: shading shift
     float4 m_params;         // x: alpha mode (0 opaque, 1 mask, 2 blend), y: cutoff, z: unlit
+    float4 m_surf0;          // surface preset: x toon amount, y roughness, z specular, w metal
+    float4 m_surf1;          // x sheen, y subsurface, z wet darkening, w wet gloss (both already times the wetness)
+    float4 m_surf2;          // x wet see-through (times the wetness)
 };
 
 // Bone matrices: a 4096x1 RGBA32F texture, 4 texels (matrix columns) per bone. A texture is used instead of
@@ -147,12 +150,25 @@ float4 ps_env(FSOut i) : SV_Target {
 // g_base = copy of the finished frame, g_shade = the game's image before the UI (may be lower resolution).
 // A pixel counts as UI when it is outside the colour range of the 3x3 neighbourhood of the pre-UI image (so
 // upscaling and sharpening do not count). Writes stencil 1 there; the avatar is not drawn on those pixels.
+// With g_light.w = 1, g_shade is instead the game's UI layer itself (transparent where there is no UI): its
+// alpha is the mask.
 float4 ps_uimask(FSOut i) : SV_Target {
     int2 p = int2(i.pos.xy);
     float3 b = g_base.Load(int3(p, 0)).rgb;
     uint ow, oh;
     g_shade.GetDimensions(ow, oh);
     int2 c = int2(i.uv * float2(ow, oh));
+    if (g_light.w > 0.5) {
+        float a = 0.0;
+        for (int ay = -1; ay <= 1; ++ay) {
+            for (int ax = -1; ax <= 1; ++ax) {
+                int2 q = clamp(c + int2(ax, ay), int2(0, 0), int2((int)ow - 1, (int)oh - 1));
+                a = max(a, g_shade.Load(int3(q, 0)).a);
+            }
+        }
+        if (a < 0.02) discard;
+        return float4(0, 0, 0, 0);
+    }
     float3 mn = 10.0;
     float3 mx = -10.0;
     for (int y = -1; y <= 1; ++y) {
@@ -212,6 +228,12 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     } else if (m_params.x < 0.5) {
         base.a = 1.0;
     }
+    // water: soaked surfaces get darker (and a little more saturated), thin fabric lets what is under it through
+    float wet_dark = m_surf1.z;
+    float wet_gloss = m_surf1.w;
+    float3 soaked = base.rgb * base.rgb / max(luminance(base.rgb), 0.02) * 0.9;
+    base.rgb = lerp(base.rgb, min(soaked, base.rgb), wet_dark * 0.5) * (1.0 - wet_dark * 0.6);
+    base.a *= 1.0 - m_surf2.x;
 
     float3 color;
     if (m_params.z > 0.5) {
@@ -225,16 +247,44 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
         shading = saturate((shading - (-1.0 + toony)) / max(1e-4, (1.0 - toony) - (-1.0 + toony)));
         float3 shade = m_shade_toony.rgb * g_shade.Sample(g_samp, i.uv).rgb;
         shade = lerp(base.rgb, shade, g_light.z);
+        float3 key, amb, env;
         if (g_sun.w > 0.5) {
             // lit like the game: direct light colored by the game's sun, ambient from the surroundings;
             // both scaled by how bright the game currently renders the area around the avatar
-            float3 env = game_light_at(i.pos.xy / g_screen.xy);
-            float3 key = luminance(env) * g_sun.rgb * 0.75 * g_light.x;
-            float3 amb = env * 0.45 * (g_light.y * 4.0);
-            color = lerp(shade, base.rgb, shading) * key + base.rgb * amb;
+            env = game_light_at(i.pos.xy / g_screen.xy);
+            key = luminance(env) * g_sun.rgb * 0.75 * g_light.x;
+            amb = env * 0.45 * (g_light.y * 4.0);
         } else {
-            color = lerp(shade, base.rgb, shading) * g_light.x + base.rgb * g_light.y;
+            env = float3(0.6, 0.62, 0.65);
+            key = g_light.x;
+            amb = g_light.y;
         }
+        float3 toon_col = lerp(shade, base.rgb, shading) * key + base.rgb * amb;
+
+        // surface preset: shading closer to the game's own materials
+        float toon_amt = m_surf0.x;
+        float metal = m_surf0.w;
+        float3 v = normalize(g_camera_pos.xyz - i.wpos);
+        float ndl = dot(n, l);
+        float ndv = saturate(dot(n, v));
+        float sss = m_surf1.y;
+        float diff = saturate((ndl + sss * 0.5) / (1.0 + sss * 0.5));
+        float3 sss_tint = lerp(float3(1, 1, 1), float3(1.0, 0.55, 0.45), sss * (1.0 - diff) * saturate(ndl + 0.6));
+        float3 game_col = base.rgb * (1.0 - 0.85 * metal) * (diff * key * sss_tint + amb);
+        float sheen = m_surf1.x * pow(1.0 - ndv, 4.0) * (0.4 + 0.6 * diff);
+        game_col += sheen * lerp(base.rgb, float3(1, 1, 1), 0.4) * (key + amb);
+
+        float rough = saturate(m_surf0.y * (1.0 - 0.8 * wet_gloss));
+        float spec_amt = m_surf0.z + wet_gloss * 0.7;
+        float3 h = normalize(l + v);
+        float pw = exp2(11.0 * (1.0 - rough) + 1.0);
+        float fres = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+        float3 spec_col = lerp(float3(1, 1, 1), base.rgb, metal);
+        float highlight = pow(saturate(dot(n, h)), pw) * (pw + 8.0) / 25.0 * saturate(ndl * 4.0);
+        float3 specular = spec_col * spec_amt * (highlight * key * lerp(fres, 1.0, metal * 0.7 + 0.3) +
+                                                env * lerp(fres, 1.0, metal) * (1.0 - rough) * 0.8);
+        // the avatar's toon look keeps its flat shading but still shines when wet
+        color = lerp(game_col, toon_col, toon_amt) + specular * saturate(1.0 - toon_amt + wet_gloss);
     }
     color += m_emissive_shift.rgb * g_emissive.Sample(g_samp, i.uv).rgb;
 
@@ -271,6 +321,9 @@ struct MaterialConstants {
     float shade_toony[4];
     float emissive_shift[4];
     float params[4];
+    float surf0[4];
+    float surf1[4];
+    float surf2[4];
 };
 
 using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
@@ -411,6 +464,8 @@ struct AvatarRenderer::Impl {
     ID3D12Resource* bound_ui_source{};
     ID3D12Resource* ui_rejected{};       // not AddRef'd: only compared
     std::vector<double> ui_samples;
+    int ui_mode{0};
+    ID3D12Resource* ui_sc_checked{}; // last image compared with the swap chain buffers (not AddRef'd) // 0: difference to the game's image before the UI, 1: alpha of the game's UI layer
     std::string ui_status{"not measured yet"};
 
     // game light: copy of the game's frame and the small light map made from it
@@ -755,6 +810,7 @@ struct AvatarRenderer::Impl {
         bound_ui_source = src;
         if (bound_ui_source) bound_ui_source->AddRef();
         ui_samples.clear();
+        ui_mode = 0;
         write_ui_descriptors();
     }
 
@@ -767,12 +823,17 @@ struct AvatarRenderer::Impl {
         for (double v : ui_samples) avg += v;
         avg /= (double)ui_samples.size();
         char buf[200];
-        if (ui_samples.size() >= 4 && avg > 0.45) {
-            // most of the screen "differs": this is not the game's image before the UI
+        if (ui_samples.size() >= 4 && avg > 0.45 && ui_mode == 0) {
+            // most of the screen "differs": maybe this is the UI layer itself (transparent where there is no UI)
+            ui_mode = 1;
+            ui_samples.clear();
+            std::snprintf(buf, sizeof buf, "testing the image as the game's UI layer");
+        } else if (ui_samples.size() >= 4 && avg > 0.45) {
+            // neither the game's image before the UI nor a UI layer
             ui_rejected = bound_ui_source;
-            std::snprintf(buf, sizeof buf, "off: the game's image before the UI did not match the screen (%.0f%% differed)", avg * 100.0);
+            std::snprintf(buf, sizeof buf, "off: the image found did not match the screen (%.0f%% differed)", avg * 100.0);
         } else {
-            std::snprintf(buf, sizeof buf, "on (%.0f%% of the screen is UI)", frac * 100.0);
+            std::snprintf(buf, sizeof buf, "on, %s (%.0f%% of the screen is UI)", ui_mode ? "UI layer" : "image before the UI", frac * 100.0);
         }
         ui_status = buf;
     }
@@ -1299,6 +1360,7 @@ void AvatarRenderer::on_device_reset() {
     if (!m->device_ok) return;
     m->wait_idle();
     m->release_swapchain_objects();
+    m->ui_sc_checked = nullptr;
 }
 
 void AvatarRenderer::clear_model() {
@@ -1544,6 +1606,25 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     }
 
     s.bind_scene_depth(f.occlusion ? f.scene_depth : nullptr);
+    // A swap chain buffer holds an earlier finished frame (with the avatar in it): never a usable image before the
+    // UI, and using it makes the avatar flicker between drawn and masked.
+    if (f.scene_output && f.scene_output != s.ui_rejected && f.scene_output != s.ui_sc_checked && s.swapchain) {
+        s.ui_sc_checked = f.scene_output;
+        DXGI_SWAP_CHAIN_DESC scd{};
+        if (SUCCEEDED(s.swapchain->GetDesc(&scd))) {
+            for (UINT i = 0; i < scd.BufferCount && i < 8; ++i) {
+                ID3D12Resource* b = nullptr;
+                if (FAILED(s.swapchain->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&b)) || !b) continue;
+                const bool same = b == f.scene_output;
+                b->Release();
+                if (same) {
+                    s.ui_rejected = f.scene_output;
+                    s.ui_status = "off: the image found is the screen itself (an earlier frame), not the game's image before the UI";
+                    break;
+                }
+            }
+        }
+    }
     // UI layering needs the game's image before the UI, a copy of the finished frame and the mask pipeline
     bool ui_active = f.ui_mask && f.scene_output && f.scene_output != s.ui_rejected &&
                      unorm_view_for(f.scene_output->GetDesc().Format) != DXGI_FORMAT_UNKNOWN &&
@@ -1604,6 +1685,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     fc.light[0] = f.brightness;
     fc.light[1] = f.ambient;
     fc.light[2] = f.shade_strength;
+    fc.light[3] = s.ui_mode == 1 ? 1.0f : 0.0f;
     fc.screen[0] = (float)s.bb_w;
     fc.screen[1] = (float)s.bb_h;
     if (s.bound_scene_depth) {
@@ -1753,6 +1835,16 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
     };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return queue_of(a) < queue_of(b); });
 
+    // soaked thin fabric is drawn blended, after the opaque parts so what is under it shows through
+    auto see_through = [&](const Impl::Prim& p) {
+        if (p.material < 0 || (size_t)p.material >= f.surfaces.size() || (size_t)p.material >= s.materials.size()) return false;
+        return f.surfaces[p.material].wet_clear * f.wetness > 0.02f && s.materials[p.material].alpha_mode != AlphaMode::Blend;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const int qa = queue_of(a) + (see_through(s.prims[a]) ? 500 : 0), qb = queue_of(b) + (see_through(s.prims[b]) ? 500 : 0);
+        return qa < qb;
+    });
+
     auto draw_prims = [&](uint32_t extra_key, bool opaque_only) {
     for (size_t oi : order) {
         const auto& p = s.prims[oi];
@@ -1761,7 +1853,7 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         const VrmMaterial& mat = has_mat ? s.materials[p.material] : def;
         const int table = has_mat ? s.material_slots[p.material] : s.material_slots.back();
 
-        const bool blend = mat.alpha_mode == AlphaMode::Blend;
+        const bool blend = mat.alpha_mode == AlphaMode::Blend || see_through(p);
         if (opaque_only && blend) continue;
         uint32_t key = 0;
         if (!mat.double_sided) key |= 1;
@@ -1787,6 +1879,20 @@ void AvatarRenderer::render_to(const FrameData& f, ID3D12Resource* bb, int targe
         mc.params[0] = (float)(int)mat.alpha_mode;
         mc.params[1] = mat.alpha_cutoff;
         mc.params[2] = mat.unlit ? 1.0f : 0.0f;
+        {
+            const SurfacePreset sp = (has_mat && (size_t)p.material < f.surfaces.size()) ? f.surfaces[p.material] : surface_presets()[0];
+            const float w = std::clamp(f.wetness, 0.0f, 1.0f);
+            if (sp.unlit) mc.params[2] = 1.0f;
+            mc.surf0[0] = sp.toon;
+            mc.surf0[1] = sp.roughness;
+            mc.surf0[2] = sp.specular;
+            mc.surf0[3] = sp.metal;
+            mc.surf1[0] = sp.sheen;
+            mc.surf1[1] = sp.subsurface;
+            mc.surf1[2] = sp.wet_darken * w;
+            mc.surf1[3] = sp.wet_gloss * w;
+            mc.surf2[0] = see_through(p) ? sp.wet_clear * w : 0.0f;
+        }
         s.cmd->SetGraphicsRoot32BitConstants(1, sizeof(mc) / 4, &mc, 0);
 
         D3D12_GPU_DESCRIPTOR_HANDLE th = s.srv_heap->GetGPUDescriptorHandleForHeapStart();

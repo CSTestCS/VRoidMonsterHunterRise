@@ -38,6 +38,14 @@ The mod is a native REFramework plugin (`reframework/plugins/VRoidAvatar.dll`) p
   before drawing the avatar, shrinks it to a 64-pixel-wide light map, and lights the avatar from the
   area around it on screen. This follows the game's exposure, time of day, weather, shade and local
   light such as fire.
+* **Materials & water**: each avatar material gets a surface preset (`src/core/materials.cpp`: toon, skin,
+  cloth, thin cloth, leather, metal, hair, glossy, fur, unlit), guessed from its name and changeable per
+  avatar in the menu. The presets add highlights, sheen and light wrap blended with the VRoid toon look.
+  Wetness is read from the hunter's own materials (any `via.render.Mesh` float variable named `*wet*`):
+  wet surfaces darken and get glossier, and soaked thin cloth is drawn see-through.
+* **UI**: the game's HUD is kept in front of the avatar by masking out pixels where the game's image
+  before the UI (or its UI layer) shows UI. Swap chain buffers are rejected, and the search also covers
+  the `via.render.layer.Overlay` layers.
 * **Physics**: VRM spring bones (VRM 0.x `secondaryAnimation` and VRM 1.0 `VRMC_springBone`) are
   simulated with the avatar's own sphere and capsule colliders, in world space. A setting controls
   how much the hunter's travel through the world swings them.
@@ -84,7 +92,7 @@ Tests:
 
 | Path | Contents |
 | --- | --- |
-| `src/core/` | Platform-independent: math, VRM loader, skeleton auto-mapping, retargeting |
+| `src/core/` | Platform-independent: math, VRM loader, skeleton auto-mapping, retargeting, surface presets |
 | `src/plugin/` | REFramework plugin: game access (`game.cpp`), SDK wrappers (`re_api.cpp`), D3D12 renderer, entry point |
 | `mod/` | Files shipped in the zip (Lua UI, README.txt, modinfo.ini for Fluffy) |
 | `third_party/` | REFramework API headers (MIT), nlohmann/json, stb_image |

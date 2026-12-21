@@ -864,86 +864,215 @@ void SceneDepthFinder::update(uint32_t bw, uint32_t bh) {
 void SceneOutputFinder::update(void* layer, uint32_t bw, uint32_t bh, ID3D12Resource* rejected) {
     if (rejected && std::find(m_rejected.begin(), m_rejected.end(), rejected) == m_rejected.end()) {
         m_rejected.push_back(rejected);
-        m_cooldown = 0; // look for another one now
+        m_cooldown = 0; // choose another one now
     }
+    if (layer != m_layer) {
+        m_rejected.clear();
+        m_layer = layer;
+    }
+
+    // The overlay (UI) layers are searched a few pointers per frame: their image (before the UI is drawn on the
+    // screen, or the UI on its own) is not a reflected property.
+    if (m_overlays.empty() || ++m_tree_age > 1800) {
+        m_tree_age = 0;
+        std::vector<void*> layers;
+        if (void* root = find_root_layer()) {
+            int budget = 4096;
+            collect_layers(root, "via.render.layer.Overlay", 0, layers, budget);
+            budget = 4096;
+            collect_layers(root, "via.render.layer.Output", 0, layers, budget);
+        }
+        if (layers != m_overlays) {
+            m_overlays = layers;
+            m_scan_layer = 0;
+            m_scan_off = 0;
+            m_scan_hits.clear();
+            m_scanned = false;
+        }
+    }
+    for (int step = 0; step < 4 && !m_scanned && !m_overlays.empty(); ++step) {
+        if (m_scan_layer >= m_overlays.size()) {
+            m_scanned = true;
+            m_cooldown = 0;
+            break;
+        }
+        void* l = m_overlays[m_scan_layer];
+        uintptr_t p = 0;
+        if (re::is_managed(l) && re::safe_read((uintptr_t)l + m_scan_off, p) && p && p != (uintptr_t)l) {
+            if (resolve_target_state((void*)p, bw, bh) != nullptr) m_scan_hits.push_back({l, m_scan_off});
+        }
+        m_scan_off += 8;
+        if (m_scan_off >= 0x400) {
+            m_scan_off = 0;
+            ++m_scan_layer;
+        }
+    }
+
     if (m_cooldown > 0) {
         --m_cooldown;
         return;
     }
     m_cooldown = 60;
-    if (layer != m_layer) m_rejected.clear();
-    m_layer = layer;
-    ID3D12Resource* found = nullptr;
-    std::string where;
-    std::string tried;
-    // The finished game image before the UI is drawn: the Output layer's "OutputTarget" (tone mapped, where the
-    // GUI layers draw afterwards). The scene layer's targets come last: they are usually HDR (before tone mapping).
-    std::vector<void*> outputs;
-    if (void* root = find_root_layer()) {
-        int budget = 4096;
-        collect_layers(root, "via.render.layer.Output", 0, outputs, budget);
-    }
+
     struct Cand {
-        void* layer;
-        const char* layer_name;
-        const char* prop;
+        ID3D12Resource* res;
+        std::string label;
     };
     std::vector<Cand> cands;
-    for (void* o : outputs) {
-        for (const char* p : {"OutputTarget", "LDRTarget", "OutputTargetState"}) cands.push_back({o, "Output", p});
+    auto add = [&](void* ts, const std::string& label) {
+        if (ID3D12Resource* r = resolve_target_state(ts, bw, bh)) {
+            for (const auto& c : cands)
+                if (c.res == r) return;
+            const auto d = r->GetDesc();
+            cands.push_back({r, label + " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " +
+                                    std::to_string((int)d.Format)});
+        }
+    };
+    int oi = 0;
+    for (void* o : m_overlays) {
+        ++oi;
+        if (!re::is_managed(o)) continue;
+        const bool is_output = re::is_a(o, "via.render.layer.Output");
+        const std::string name = std::string{is_output ? "Output" : "Overlay"} + "#" + std::to_string(oi);
+        for (const char* prop : {"OutputTarget", "MainTarget", "TargetState"}) {
+            void* ts = nullptr;
+            if (re::get_reflection_property(o, prop, &ts, sizeof(ts)) && ts) add(ts, name + "." + prop);
+        }
     }
-    if (layer != nullptr) {
-        for (const char* p : {"OutputTarget", "LDRTarget", "LDRPostProcessTarget", "PostMainTarget"}) cands.push_back({layer, "Scene", p});
+    for (const auto& h : m_scan_hits) {
+        uintptr_t p = 0;
+        if (!re::is_managed(h.first) || !re::safe_read((uintptr_t)h.first + h.second, p) || !p) continue;
+        int idx = 0;
+        for (size_t i = 0; i < m_overlays.size(); ++i)
+            if (m_overlays[i] == h.first) idx = (int)i + 1;
+        char off[16];
+        std::snprintf(off, sizeof off, "+0x%x", (unsigned)h.second);
+        add((void*)p, std::string{re::is_a(h.first, "via.render.layer.Output") ? "Output" : "Overlay"} + "#" + std::to_string(idx) + off);
     }
+    if (layer != nullptr && re::is_managed(layer)) {
+        for (const char* prop : {"OutputTarget", "LDRTarget", "PostMainTarget"}) {
+            void* ts = nullptr;
+            if (re::get_reflection_property(layer, prop, &ts, sizeof(ts)) && ts) add(ts, std::string{"Scene."} + prop);
+        }
+    }
+
+    ID3D12Resource* found = nullptr;
+    std::string where, tried;
     for (const auto& c : cands) {
-        if (!re::is_managed(c.layer)) continue;
-        void* ts = nullptr;
-        if (!re::get_reflection_property(c.layer, c.prop, &ts, sizeof(ts)) || ts == nullptr) continue; // no such property
-        std::string label = std::string{c.layer_name} + "." + c.prop;
-        ID3D12Resource* r = resolve_target_state(ts, bw, bh);
-        if (r == nullptr) {
-            tried += label + ": no screen-sized image; ";
+        if (std::find(m_rejected.begin(), m_rejected.end(), c.res) != m_rejected.end()) {
+            tried += c.label + " (did not work); ";
             continue;
         }
-        const auto d = r->GetDesc();
-        label += " " + std::to_string((unsigned)d.Width) + "x" + std::to_string(d.Height) + " fmt " + std::to_string((int)d.Format);
-        if (std::find(m_rejected.begin(), m_rejected.end(), r) != m_rejected.end()) {
-            tried += label + " (rejected); ";
+        const auto f = c.res->GetDesc().Format;
+        const bool hdr = f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                         f == DXGI_FORMAT_R32G32B32A32_FLOAT;
+        if (hdr) {
+            tried += c.label + " (HDR); ";
             continue;
         }
-        if (d.Format == DXGI_FORMAT_R11G11B10_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-            d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS || d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
-            tried += label + " (HDR, kept as last resort); ";
-            if (found == nullptr) {
-                found = r;
-                where = label;
-            }
-            continue;
+        if (found == nullptr) {
+            found = c.res;
+            where = c.label;
+        } else {
+            tried += c.label + " (next); ";
         }
-        found = r;
-        where = label;
-        break;
     }
-    m_tried = std::to_string(outputs.size()) + " output layer(s); " + tried;
     if (found != m_resource) {
         if (m_resource) m_resource->Release();
         m_resource = found;
         if (m_resource) m_resource->AddRef();
-        if (found) {
-            const auto d = found->GetDesc();
-            re::log_info("Scene image before the UI: %s %ux%u format %d", where.c_str(), (unsigned)d.Width, d.Height, (int)d.Format);
+        if (found) re::log_info("UI layering: trying %s", where.c_str());
+    }
+    m_status = (found ? "using " + where : std::string{"nothing usable found"}) + " [" + std::to_string(m_overlays.size()) +
+               " UI/output layers" + (m_scanned ? "" : ", still searching") + "; " + tried + "]";
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wetness
+// ------------------------------------------------------------------------------------------------
+namespace {
+// a float result may come back as float or as double depending on the REFramework version
+bool result_float(const re::InvokeResult& r, float& out) {
+    if (!r.ok) return false;
+    float f = 0;
+    double d = 0;
+    std::memcpy(&f, r.bytes, 4);
+    std::memcpy(&d, r.bytes, 8);
+    const bool f_ok = std::isfinite(f) && f >= -1.0f && f <= 100.0f;
+    const bool d_ok = std::isfinite(d) && d >= -1.0 && d <= 100.0;
+    if (f_ok && (f != 0.0f || !d_ok || d == 0.0)) {
+        out = f;
+        return true;
+    }
+    if (d_ok) {
+        out = (float)d;
+        return true;
+    }
+    return false;
+}
+
+std::string lower_copy(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+} // namespace
+
+void HunterWetness::update(const std::vector<void*>& meshes) {
+    if (--m_cooldown > 0) return;
+    m_cooldown = 10;
+    if (meshes != m_meshes) {
+        // find the wetness variables once per set of meshes
+        m_meshes = meshes;
+        m_vars.clear();
+        for (void* mesh : meshes) {
+            if (!re::is_managed(mesh)) continue;
+            const auto t = re::type_of(mesh);
+            const auto m_num = re::find_method(t, "get_MaterialNum");
+            const auto m_vnum = re::find_method(t, "getMaterialVariableNum");
+            const auto m_vname = re::find_method(t, "getMaterialVariableName");
+            if (!m_num || !m_vnum || !m_vname) continue;
+            uint32_t mats = 0;
+            const auto rn = re::invoke(m_num, mesh);
+            if (!rn.ok) continue;
+            std::memcpy(&mats, rn.bytes, 4);
+            for (uint32_t mi = 0; mi < mats && mi < 64; ++mi) {
+                void* a1[] = {(void*)(uintptr_t)mi};
+                const auto rv = re::invoke(m_vnum, mesh, a1, 1);
+                if (!rv.ok) continue;
+                uint32_t vars = 0;
+                std::memcpy(&vars, rv.bytes, 4);
+                for (uint32_t vi = 0; vi < vars && vi < 256; ++vi) {
+                    void* a2[] = {(void*)(uintptr_t)mi, (void*)(uintptr_t)vi};
+                    const std::string name = re::read_string(re::invoke(m_vname, mesh, a2, 2).ptr());
+                    const std::string ln = lower_copy(name);
+                    if (ln.find("wet") == std::string::npos) continue;
+                    if (ln.find("color") != std::string::npos || ln.find("map") != std::string::npos || ln.find("tex") != std::string::npos)
+                        continue;
+                    m_vars.push_back({mesh, mi, vi, name});
+                    break; // one per material is enough
+                }
+            }
+        }
+        if (m_vars.empty()) {
+            m_source = meshes.empty() ? "hunter's meshes not found yet" : "the hunter's materials have no wetness value";
+            re::log_info("Wetness: %s (%zu meshes)", m_source.c_str(), meshes.size());
+        } else {
+            re::log_info("Wetness: %zu material values, e.g. '%s'", m_vars.size(), m_vars[0].name.c_str());
         }
     }
-    if (m_resource) {
-        const auto d = m_resource->GetDesc();
-        m_status = where;
-        (void)d;
-    } else {
-        m_status = "not found";
+    float best = 0.0f;
+    bool any = false;
+    for (const auto& v : m_vars) {
+        if (!re::is_managed(v.mesh)) continue;
+        void* a2[] = {(void*)(uintptr_t)v.material, (void*)(uintptr_t)v.index};
+        float f = 0;
+        if (result_float(re::call_args(v.mesh, "getMaterialFloat", a2, 2), f)) {
+            best = std::max(best, f);
+            any = true;
+        }
     }
-    m_status += " [" + m_tried + "]";
-    // a good (non-HDR) image is kept for a while; otherwise look again soon (the game creates its layers late)
-    m_cooldown = (m_resource && where.find("HDR") == std::string::npos && tried.find((where + " (HDR").c_str()) == std::string::npos) ? 600 : 120;
+    if (!m_vars.empty()) m_source = any ? "from the hunter's '" + m_vars[0].name + "'" : "the hunter's wetness value could not be read";
+    m_value = std::clamp(best, 0.0f, 1.0f);
 }
 
 // ------------------------------------------------------------------------------------------------
